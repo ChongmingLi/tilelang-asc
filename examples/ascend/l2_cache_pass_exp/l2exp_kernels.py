@@ -44,10 +44,12 @@ def stream_load(blocks=32, tile_bytes=TILE_BYTES, iters=1, dtype=BF16, ctrl=None
     """
     tile = tile_elems(tile_bytes, dtype)
     trips = iters if symbolic_iters is None else T.symbolic(symbolic_iters)
-    total = blocks * tile * trips
 
+    # Annotation extents may only use names the body also uses: the eager
+    # frontend resolves closure variables through the function's free
+    # variables, which annotation-only names are not part of on Python >= 3.14.
     @T.prim_func
-    def main(X: T.Tensor((total,), dtype)):
+    def main(X: T.Tensor((blocks * tile * trips,), dtype)):
         with T.Kernel(blocks) as bx:
             ub = T.alloc_shared((tile,), dtype)
             for it in T.serial(trips):
@@ -136,10 +138,12 @@ def conditional_load(blocks=32, tile_bytes=TILE_BYTES, iters=4, dtype=BF16):
 def copy_out(blocks=32, tile_bytes=TILE_BYTES, iters=1, dtype=BF16, store_ctrl=None):
     """Streaming X load plus a UB->GM store that nothing else touches."""
     tile = tile_elems(tile_bytes, dtype)
-    total = blocks * tile * iters
 
     @T.prim_func
-    def main(X: T.Tensor((total,), dtype), OUT: T.Tensor((total,), dtype)):
+    def main(
+        X: T.Tensor((blocks * tile * iters,), dtype),
+        OUT: T.Tensor((blocks * tile * iters,), dtype),
+    ):
         with T.Kernel(blocks) as bx:
             ub = T.alloc_shared((tile,), dtype)
             for it in T.serial(iters):
@@ -153,10 +157,12 @@ def copy_out(blocks=32, tile_bytes=TILE_BYTES, iters=1, dtype=BF16, store_ctrl=N
 def store_then_read(blocks=32, tile_bytes=TILE_BYTES, iters=1, dtype=BF16):
     """Stores to C and reads the same bytes back inside one kernel."""
     tile = tile_elems(tile_bytes, dtype)
-    total = blocks * tile * iters
 
     @T.prim_func
-    def main(X: T.Tensor((total,), dtype), C: T.Tensor((total,), dtype)):
+    def main(
+        X: T.Tensor((blocks * tile * iters,), dtype),
+        C: T.Tensor((blocks * tile * iters,), dtype),
+    ):
         with T.Kernel(blocks) as bx:
             ub = T.alloc_shared((tile,), dtype)
             ub2 = T.alloc_shared((tile,), dtype)
@@ -204,8 +210,8 @@ def block_private_gemm(blocks=32, M=128, N=128, K=4096, dtype=BF16, tile_k=128):
 
     @T.prim_func
     def main(
-        A: T.Tensor((blocks * M, K), dtype),
-        B: T.Tensor((N, K), dtype),
+        A: T.Tensor((blocks * M, KT * tile_k), dtype),
+        B: T.Tensor((N, KT * tile_k), dtype),
         C: T.Tensor((blocks * M, N), "float32"),
     ):
         with T.Kernel(blocks) as bx:
@@ -227,8 +233,8 @@ def block_shared_gemm(blocks=32, M=128, N=128, K=4096, dtype=BF16, tile_k=128):
 
     @T.prim_func
     def main(
-        X: T.Tensor((M, K), dtype),
-        W: T.Tensor((N, K), dtype),
+        X: T.Tensor((M, KT * tile_k), dtype),
+        W: T.Tensor((N, KT * tile_k), dtype),
         C: T.Tensor((blocks * M, N), "float32"),
     ):
         with T.Kernel(blocks) as bx:

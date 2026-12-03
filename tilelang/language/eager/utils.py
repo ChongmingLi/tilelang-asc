@@ -44,8 +44,22 @@ def get_func_nonlocals(func):
     # Nonlocal references are named in co_freevars and resolved
     # by looking them up in __closure__ by positional index
     nonlocal_vars = {}
-    if func.__closure__ is not None:
-        for var, cell in zip(code.co_freevars, func.__closure__):
+    scopes = [(code, func.__closure__)]
+    # Since PEP 649 (Python 3.14) annotations are evaluated lazily by the
+    # function's __annotate__, so an outer name that only appears in a
+    # parameter annotation is a free variable of __annotate__ rather than of
+    # the function itself. Collect those names as well; earlier Pythons have
+    # no __annotate__ and the extra scope is skipped.
+    annotate = getattr(func, "__annotate__", None)
+    annotate_code = getattr(annotate, "__code__", None)
+    if annotate_code is not None:
+        scopes.append((annotate_code, annotate.__closure__))
+    for scope_code, closure in scopes:
+        if closure is None:
+            continue
+        for var, cell in zip(scope_code.co_freevars, closure):
+            if var in nonlocal_vars:
+                continue
             try:
                 nonlocal_vars[var] = cell.cell_contents
             except ValueError as err:

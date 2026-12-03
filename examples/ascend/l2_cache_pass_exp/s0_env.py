@@ -30,6 +30,13 @@ def main() -> int:
     print("== S0 environment ==")
 
     report.check("python >= 3.10", True, sys.version_info >= (3, 10), platform.python_version())
+    report.add(
+        "python version (CI uses 3.12)",
+        "3.12 recommended",
+        platform.python_version(),
+        "OK",
+        "on 3.14 parameter annotations are evaluated lazily; kernels whose annotations use names absent from the body need the get_func_nonlocals fix in tilelang/language/eager/utils.py",
+    )
     try:
         import tilelang
         import tilelang.testing

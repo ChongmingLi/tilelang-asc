@@ -90,6 +90,15 @@ CMake 的 `file(GLOB ...)` 自动收集，不需要改 `CMakeLists.txt`；因为
 以下命令都在仓库根目录执行。A5 的 CI 配置（`.github/workflows/ascend950-ci.yml`）
 使用 CANN 9.3.0、Ubuntu 22.04、Python 3.12，下面的步骤与它保持一致。
 
+### 2.0 Python 版本
+
+建议使用 Python 3.12，与 CI 镜像一致。Python 3.14 起，形参标注是延迟求值的，只在标注里
+出现、函数体里没有用到的外层变量不会再出现在函数的自由变量表里，前端会报
+`NameError: name '...' is not defined`。仓库里的 `example_vecadd.py`、`example_rmsnorm.py`、
+`example_gemm.py` 都是这种写法，S4 和 S7 会用到它们。`tilelang/language/eager/utils.py` 的
+`get_func_nonlocals` 已经补上了这类变量，但这个修复还没有在 3.14 上实际运行过；如果这三个
+算子仍然构建失败，请换用 3.12。S0 会记录当前的 Python 版本。
+
 ### 2.1 加载 CANN
 
 ```bash
