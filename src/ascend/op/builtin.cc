@@ -15,6 +15,10 @@ namespace tl {
 using namespace tirx;
 
 TVM_REGISTER_PASS_CONFIG_OPTION(kEnableAutoSchedule, Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION(kEnableAutoL2Cache, Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION(kAutoL2CacheVerbose, Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION(kAutoL2CacheExperimental, Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION(kL2CacheSizeBytes, Integer);
 
 // Emitted by tilelang.ascend.language.assume_conflict/assume_no_conflict and
 // consumed by src/ascend/transform/normalize_conflict_hints.cc, so it lives
