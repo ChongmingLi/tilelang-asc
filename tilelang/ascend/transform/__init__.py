@@ -296,6 +296,34 @@ def MergeUBAllocations(align_bytes: int = 16, disable_reuse: bool = False):
     return _ffi_api.MergeUBAllocations(align_bytes, disable_reuse)  # type: ignore
 
 
+def AutoL2Cache(arch: str):
+    """Select the L2 cache mode of Ascend DMA copies from their access pattern.
+
+    Runs right after :func:`AscendInsertOOBPadding`. Each GM access site whose
+    reuse the pass can prove is classified, and the verdict is recorded in the
+    ``l2_cache_ctrl_auto`` annotation, which copy lowering reads only when the
+    copy carries no user ``l2_cache_ctrl``. Only a proven one-pass GM load
+    changes the generated code (``NOTALLOC_KEEP`` once its footprint reaches
+    the bypass threshold); every other verdict keeps the path default.
+
+    Disabled unless ``PassConfigKey.TL_ENABLE_AUTO_L2_CACHE`` is set. An arch
+    without a verified hardware profile (anything but ``"dav-3510"``) leaves
+    the IRModule unchanged.
+
+    Parameters
+    ----------
+    arch : str
+        NPU arch of the target, as resolved by
+        ``tilelang.contrib.bisheng.get_target_npu_arch``.
+
+    Returns
+    -------
+    fpass : tvm.transform.Pass
+        The result pass
+    """
+    return _ffi_api.AutoL2Cache(arch)  # type: ignore
+
+
 def MarkScalarDcacheBypass():
     """Rewrite scalar global buffer accesses to use dcache bypass intrinsics
     for buffers that have writes (scalar BufferStore or MTE copy). Pure-read
@@ -339,6 +367,7 @@ __all__ = [
     "AscendLayoutInference",
     "AscendLowerTileOp",
     "AssignCore",
+    "AutoL2Cache",
     "AutoSchedule",
     "InsertSync",
     "LowerScheduledTIR",

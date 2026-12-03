@@ -18,6 +18,13 @@
 namespace tvm {
 namespace tl {
 
+/*! \brief Annotation key of the user-specified L2 cache mode (an IntImm). */
+constexpr const char *kL2CacheCtrlAnnotation = "l2_cache_ctrl";
+
+/*! \brief Annotation key of the compiler-selected L2 cache mode (an IntImm),
+ *         read only when the Call carries no kL2CacheCtrlAnnotation. */
+constexpr const char *kL2CacheCtrlAutoAnnotation = "l2_cache_ctrl_auto";
+
 /*!
  * \brief Typed Ascend view of a tile copy.
  *
@@ -43,8 +50,9 @@ public:
   Optional<PrimExpr> pad_value; // "pad_value": GM->UB pad fill value
 
   /*!
-   * \brief l2_cache_ctrl with a path-specific default (GM loads default to 0,
-   *        UB->GM stores to NOTALLOC_KEEP).
+   * \brief l2_cache_ctrl with a path-specific default (GM loads and L0C->GM
+   *        stores default to NORMAL_FIRST_VICTIM, UB->GM stores to the store
+   *        enum's NOTALLOC_CLEAN).
    */
   int L2CacheCtrlOr(int default_value) const {
     if (l2_cache_ctrl.defined()) {

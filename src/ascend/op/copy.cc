@@ -1212,8 +1212,15 @@ void DecodeAscendCopyAnnotations(AscendCopyNode *node) {
   node->data_select = int_or("data_select", 0);
   node->mx_sf_data = std::nullopt;
   node->l2_cache_ctrl = std::nullopt;
-  if (auto val = node->annotations.Get("l2_cache_ctrl")) {
+  if (auto val = node->annotations.Get(kL2CacheCtrlAnnotation)) {
     if (const auto *int_val = val->as<IntImmNode>()) {
+      node->l2_cache_ctrl = Integer(int_val->value);
+    }
+  } else if (auto auto_val =
+                 node->annotations.Get(kL2CacheCtrlAutoAnnotation)) {
+    // Only a missing user hint falls back to the compiler-selected mode; a
+    // present but malformed user hint keeps the path default.
+    if (const auto *int_val = auto_val->as<IntImmNode>()) {
       node->l2_cache_ctrl = Integer(int_val->value);
     }
   }
