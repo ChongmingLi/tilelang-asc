@@ -318,7 +318,7 @@ private:
   }
 
   void VisitStmt_(const AttrStmtNode *op) override {
-    const bool is_block = op->attr_key == attr::thread_extent;
+    const bool is_block = op->attr_key == tirx::attr::thread_extent;
     if (is_block) {
       IterVar iv = Downcast<IterVar>(op->node);
       block_frames_.push_back(BlockFrame{iv->var, op->value});

@@ -28,14 +28,15 @@ using namespace tirx;
 
 namespace ascend {
 
-namespace {
-
 // PassContext keys; mirror tilelang.transform.pass_config.PassConfigKey.
+// Visible to AutoL2Cache() below, which lives outside this namespace.
 constexpr const char *kEnableAutoL2Cache = "tl.enable_auto_l2_cache";
 constexpr const char *kAutoL2CacheVerbose = "tl.auto_l2_cache_verbose";
 constexpr const char *kAutoL2CacheExperimental =
     "tl.auto_l2_cache_experimental";
 constexpr const char *kL2CacheSizeBytes = "tl.l2_cache_size_bytes";
+
+namespace {
 
 /*! \brief Why a site received its mode; written only in verbose mode. */
 constexpr const char *kPolicyReasonAnnotation = "l2_cache_policy_reason";
@@ -94,11 +95,11 @@ tvm::transform::Pass AutoL2Cache(const String &arch) {
   auto pass_func = [arch](PrimFunc func, const IRModule &,
                           const PassContext &ctx) -> PrimFunc {
     const bool enabled =
-        ctx->GetConfig<Bool>(kEnableAutoL2Cache, Bool(false)).value();
+        ctx->GetConfig<Bool>(ascend::kEnableAutoL2Cache, Bool(false)).value();
     if (!enabled) {
       return func;
     }
-    const L2HwProfile *base_profile =
+    const ascend::L2HwProfile *base_profile =
         ascend::L2HwProfile::Get(std::string(arch));
     if (base_profile == nullptr) {
       return func;
@@ -106,7 +107,7 @@ tvm::transform::Pass AutoL2Cache(const String &arch) {
     ascend::L2HwProfile profile = *base_profile;
     const int64_t capacity =
         ctx->GetConfig<IntImm>(
-               kL2CacheSizeBytes,
+               ascend::kL2CacheSizeBytes,
                IntImm(DataType::Int(64), profile.l2_capacity_bytes))
             .value()
             ->value;
@@ -115,9 +116,10 @@ tvm::transform::Pass AutoL2Cache(const String &arch) {
       profile.min_bypass_bytes = capacity / 4;
     }
     const bool verbose =
-        ctx->GetConfig<Bool>(kAutoL2CacheVerbose, Bool(false)).value();
+        ctx->GetConfig<Bool>(ascend::kAutoL2CacheVerbose, Bool(false)).value();
     const bool experimental =
-        ctx->GetConfig<Bool>(kAutoL2CacheExperimental, Bool(false)).value();
+        ctx->GetConfig<Bool>(ascend::kAutoL2CacheExperimental, Bool(false))
+            .value();
 
     ascend::L2AccessAnalysis analysis = ascend::L2AccessAnalysis::Analyze(func);
     std::unordered_map<const CallNode *, ascend::L2Decision> decisions;
