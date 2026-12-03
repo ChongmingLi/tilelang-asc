@@ -101,7 +101,8 @@ def main() -> int:
         report.check(f"{name}/at_least_one_site_logged", True, bool(rows))
         for kind, substring in expected:
             hits = [r for r in rows if r["kind"] == kind and substring in r["reason"]]
-            report.check(f"{name}/has[{kind}: {substring or 'any'}]", True, bool(hits), f"{len(hits)} site(s)")
+            logged = "; ".join(f"{r['kind']} {r['reason']}" for r in rows) or "no site logged"
+            report.check(f"{name}/has[{kind}: {substring or 'any'}]", True, bool(hits), f"{len(hits)} site(s); logged: {logged}")
         wrong = [r for r in rows if r["bypass_from"] != DEFAULT_THRESHOLD]
         report.check(f"{name}/threshold_in_log_is_{DEFAULT_THRESHOLD}", True, not wrong, "the pass must use the default profile here")
         report.extra["s5_verbose_sites"][name] = rows
