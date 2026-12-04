@@ -45,6 +45,7 @@ def allow_auto_l2_cache(pass_ctx=None) -> bool:
     if pass_ctx is None:
         pass_ctx = tilelang.transform.get_pass_context()
     # PassContext may hand the value back as a TVM object; callers want a bool.
+    return bool(pass_ctx.config.get(tilelang.PassConfigKey.TL_ENABLE_AUTO_L2_CACHE, False))
 
 
 def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
