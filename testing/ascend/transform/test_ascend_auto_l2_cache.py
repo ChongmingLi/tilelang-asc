@@ -2,7 +2,7 @@
 user hints alone."""
 
 import pytest
-from tilelang import tvm, transform
+from tilelang import tvm, transform as tl_transform
 from tilelang.ascend import transform
 from tilelang.ascend.pipeline import allow_auto_l2_cache
 from tvm import tirx
@@ -111,7 +111,7 @@ def test_one_pass_load_gets_notalloc_keep_and_lowering_uses_it():
     after = _run(_streaming_load())
     assert _modes(after) == [4]
     with tvm.target.Target("ascend"):
-        lowered = transform.LowerAccessPtr()(transform.AscendLowerTileOp()(after))
+        lowered = tl_transform.LowerAccessPtr()(transform.AscendLowerTileOp()(after))
     (call,) = calls(lowered, "tl.ascend_copy_gm_to_ubuf")
     assert int(call.args[8]) == 4
 

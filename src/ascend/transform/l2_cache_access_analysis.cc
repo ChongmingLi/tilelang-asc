@@ -122,12 +122,6 @@ bool IsScalarBuffer(const Buffer &buffer) {
   return true;
 }
 
-/*! \brief Whether \p vars contains \p var. */
-bool ContainsVar(const std::vector<Var> &vars, const Var &var) {
-  return std::any_of(vars.begin(), vars.end(),
-                     [&var](const Var &entry) { return entry.same_as(var); });
-}
-
 // ============================================================================
 // 2. Region prover
 // ============================================================================
@@ -227,10 +221,11 @@ bool ProveSelfDisjoint(const GMAccessSite &site,
  * \brief Try to prove that \p a and \p b touch disjoint elements in every
  *        pair of executions.
  *
- * Both sites are instantiated as independent executions: every instance
- * variable is renamed per side and the instances are required to differ in at
- * least one of the variables they share. Pairs that agree on all shared
- * variables are therefore not covered and fail the proof.
+ * Both sites are instantiated as independent executions, so every instance
+ * variable is renamed per side. The pairs are not required to differ: two
+ * sites of the same iteration read the same bytes when their regions agree,
+ * which is the most common kind of reuse. Requiring a difference would hide
+ * exactly those pairs and let a load that is read twice pass as one-pass.
  */
 bool ProveSitesDisjoint(const GMAccessSite &a, const GMAccessSite &b) {
   // A different buffer object on the same storage (T.view, T.reshape) has
@@ -244,19 +239,8 @@ bool ProveSitesDisjoint(const GMAccessSite &a, const GMAccessSite &b) {
   RenameBothSides(a.block_vars, &a_sub, &b_sub);
   RenameBothSides(b.loop_vars, &a_sub, &b_sub);
   RenameBothSides(b.block_vars, &a_sub, &b_sub);
-  std::vector<Var> differ;
-  for (const Var &var : a.loop_vars) {
-    if (ContainsVar(b.loop_vars, var)) {
-      differ.push_back(var);
-    }
-  }
-  for (const Var &var : a.block_vars) {
-    if (ContainsVar(b.block_vars, var)) {
-      differ.push_back(var);
-    }
-  }
   return ProveRegionsDisjoint(a.region, a.ctx, a_sub, b.region, b.ctx, b_sub,
-                              differ);
+                              {});
 }
 
 // ============================================================================
