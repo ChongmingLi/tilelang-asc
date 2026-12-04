@@ -276,15 +276,20 @@ public:
   }
 
 private:
-  template <typename LoopNode> void VisitLoop(const LoopNode *op) {
-    Stmt loop = GetRef<LoopNode>(op);
+  /*! \brief Visit the body of \p op with \p loop on the loop stack. The caller
+   *         passes the handle because GetRef needs it spelled out. */
+  template <typename LoopNode>
+  void VisitLoop(Stmt loop, const LoopNode *op) {
     loops_.push_back(loop);
     StmtExprVisitor::VisitStmt_(op);
     loops_.pop_back();
   }
 
-  void VisitStmt_(const ForNode *op) final { VisitLoop(op); }
-  void VisitStmt_(const WhileNode *op) final { VisitLoop(op); }
+  void VisitStmt_(const ForNode *op) final { VisitLoop(GetRef<For>(op), op); }
+
+  void VisitStmt_(const WhileNode *op) final {
+    VisitLoop(GetRef<While>(op), op);
+  }
 
   void VisitStmt_(const BufferStoreNode *op) final {
     if (IsScalarBuffer(op->buffer)) {
@@ -403,7 +408,7 @@ public:
         continue;
       }
       if (then_changed && else_changed) {
-        Store(cell, MergeValues(cond, then_entry.value, else_entry.value));
+        Store(cell, MergeValues(cond, then_entry.value, else_entry->value));
         continue;
       }
       if (!before_entry.has_value() ||
@@ -415,7 +420,7 @@ public:
                       ? MergeValues(cond, then_entry.value,
                                     before_entry->value)
                       : MergeValues(cond, before_entry->value,
-                                    else_entry.value));
+                                    else_entry->value));
     }
   }
 
@@ -480,6 +485,10 @@ struct BlockFrame {
   Var var;
   PrimExpr extent;
 };
+
+// Defined in section 6; the collector schedules them after its walk.
+void ComputeFootprint(GMAccessSite *site);
+void Classify(L2AccessAnalysis *analysis);
 
 /*!
  * \brief Inline the trusted scalar state and bind definitions of an index
@@ -621,7 +630,7 @@ public:
     for (GMAccessSite &site : analysis_.sites) {
       ComputeFootprint(&site);
     }
-    Classify();
+    Classify(&analysis_);
     return std::move(analysis_);
   }
 

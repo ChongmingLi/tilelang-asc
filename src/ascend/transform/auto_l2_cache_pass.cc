@@ -195,7 +195,8 @@ tvm::transform::Pass AutoL2Cache(const String &arch) {
       // site is kExplicit and needs no decision. Keep the reason an earlier
       // verbose run wrote for it.
       const bool has_reason =
-          site.call->annotations.Get(kPolicyReasonAnnotation).has_value();
+          site.call->annotations.Get(ascend::kPolicyReasonAnnotation)
+              .has_value();
       if (site.cls == ascend::L2AccessClass::kExplicit &&
           (!verbose || has_reason)) {
         continue;
