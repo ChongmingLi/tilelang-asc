@@ -47,6 +47,11 @@ run_stage() {
   fi
 }
 
+# S0 exits with status 3 when the toolkit cannot compile tilelang device code.
+device_compile_broken() {
+  [[ "${RC[S0]:-0}" -eq 3 ]]
+}
+
 # Succeeds when S2 or S3 ran and failed; the device stages are then skipped.
 static_failed() {
   local bad=()
@@ -75,12 +80,17 @@ if has_stage 2; then
   run_stage 2 static-chain "$PY" "$HERE/s2_static_chain.py" --out-dir "$OUT_DIR"
 fi
 
-if has_stage 3 && ! static_failed; then
+if device_compile_broken; then
+  echo "Skipping S3, S4 and S5: S0 found that this machine cannot compile tilelang device code (see logs/S0_env.log)."
+  echo "S3 S4 S5 skipped: device code does not compile on this machine" >> "$OUT_DIR/stage_status.txt"
+elif has_stage 3 && ! static_failed; then
   run_stage 3 binary "$PY" "$HERE/s3_binary.py" --out-dir "$OUT_DIR"
 fi
 
 if has_stage 4 || has_stage 5; then
-  if static_failed; then
+  if device_compile_broken; then
+    :
+  elif static_failed; then
     echo "Skipping the device stages because ${STATIC_FAILURES} failed. Fix the static stages first, or set L2EXP_IGNORE_STATIC=1."
     echo "S4 S5 skipped: ${STATIC_FAILURES} failed" >> "$OUT_DIR/stage_status.txt"
   elif ! npu_visible; then

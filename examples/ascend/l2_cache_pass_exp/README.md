@@ -47,7 +47,7 @@ NPU 上的结果与耗时                              ── S4 / S5
 
 | 阶段 | 脚本 | 需要 | 内容 |
 |---|---|---|---|
-| S0 | `s0_env.py` | tilelang 已构建 | 环境自检：导入的是本仓库的 tilelang、Ascend 后端与 pass 已编入、流水线按开关插入 pass |
+| S0 | `s0_env.py` | tilelang 已构建（设备编译自检另需 bisheng） | 环境自检：导入的是本仓库的 tilelang、Ascend 后端与 pass 已编入、流水线按开关插入 pass |
 | S1 | pytest | tilelang 已构建 | 运行 `testing/ascend/transform/test_ascend_auto_l2_cache.py` |
 | S2 | `s2_static_chain.py` | tilelang 已构建 | 每个用例降低三种变体，逐层核对 L2 操作数；verbose 原因；阈值扫描 |
 | S3 | `s3_binary.py` | S2 + bisheng | 用 JIT 相同的方式把 S2 的源码编成设备 ELF，比较指纹 |
@@ -88,7 +88,14 @@ pass 本身尚未提交，`git status` 中所有改动和新文件都要带走�
 
 最省事的做法是打包整个工作区（不含 `build/`、`.git/`、`__pycache__/`）。
 
-### 4.2 编译
+### 4.2 工具链版本
+
+设备代码的编译需要与仓库 CI 相同的 CANN 版本。CI 镜像是
+`tilelang-asc:cann9.3.0-weekly...-ubuntu22.04-py3.12`。在只有 CANN 9.1.0 的容器里，
+tilelang 自带的 Ascend 模板头文件会报 `use of undeclared identifier 'asc_pack_to_high'` 等错误，
+任何 kernel 都无法完成设备编译，这与 pass 无关。
+
+### 4.3 编译
 
 `src/ascend/transform/*.cc` 由 CMake 的 `file(GLOB ...)` 收集。服务器上如果是增量编译，
 必须重新 configure，否则新增的 `.cc` 不会被发现：
@@ -100,7 +107,7 @@ export PYTHONPATH="$PWD:$PYTHONPATH"
 python -c "from tilelang.ascend import transform; print(transform.AutoL2Cache('dav-3510'))"   # 应输出 tl.AutoL2Cache
 ```
 
-### 4.3 运行
+### 4.4 运行
 
 ```bash
 # 一键：S0–S5，结果写到 l2_cache_pass_exp_out/
@@ -144,6 +151,7 @@ python examples/ascend/l2_cache_pass_exp/s5_perf.py --out-dir l2_cache_pass_exp_
 | `target="ascend"` 解析出的架构 | `dav-3510`（其他架构只会得到警告） |
 | 流水线 | 开关打开时插入了 `tl.AutoL2Cache` 并写入 4；开关关闭或为 False 时不插入 |
 | bisheng | 能找到（找不到时 S3 无法运行） |
+| 设备代码可编译 | 用 bisheng 编译一个关闭 pass 的最简 kernel。失败时 S0 以状态 3 退出，`run_all.sh` 跳过 S3–S5 |
 | NPU | 设备名包含 950（其他型号只会得到警告） |
 
 ### S2 静态链路
@@ -245,6 +253,7 @@ ELF 保存在 `<out>/bin/<用例>.<变体>.aibin`，需要在指令层面确认�
 | 现象 | 可能原因与处理 |
 |---|---|
 | S0 报 tilelang 不在本仓库内 | 从仓库根目录运行，或设置 `PYTHONPATH=$PWD` |
+| S0 报“设备代码不可编译”，S3–S5 被跳过 | 容器里的 CANN 版本过旧，换用 CI 同版本的镜像后重新运行 |
 | `Cannot find ... tl.transform.AutoL2Cache` | 新增的 `.cc` 没有编入：删除 `build/` 后重新 configure 并编译 |
 | S2 某个用例的决策与期望不符，但其他用例正常 | 打开该用例的 verbose 原因，对照 `Classify` 的判定顺序看它被分到了哪一类 |
 | "只改注解"失败 | pass 改动了 L2 注解以外的 IR，属于需要修复的问题 |

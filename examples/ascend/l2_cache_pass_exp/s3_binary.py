@@ -49,7 +49,7 @@ def run_case(rec: C.Recorder, case, out_dir: Path, table: dict) -> None:
         try:
             binary = C.device_binary(source, path=out_dir / "bin" / f"{name}.{variant}.aibin")
         except Exception as err:  # noqa: BLE001
-            rec.error(f"{name}: bisheng build [{variant}]", C.describe_exception(err, 600))
+            rec.error(f"{name}: bisheng build [{variant}]", C.compiler_errors(err))
             return
         binaries[variant] = binary["sha256"]
         row[variant] = {"sha256": binary["sha256"], "bytes": binary["bytes"], "source_sha256": _sha(source)}

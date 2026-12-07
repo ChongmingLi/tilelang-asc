@@ -267,6 +267,18 @@ def env_info() -> dict:
     return info
 
 
+def compiler_errors(err: BaseException, limit: int = 4) -> str:
+    """The first ``error:`` lines of a failed device compilation.
+
+    The compiler wraps its output in a long RuntimeError that ends with the
+    whole source; the lines that name the problem are what a reader needs.
+    """
+    lines = [line.strip() for line in str(err).splitlines() if "error:" in line]
+    if not lines:
+        return describe_exception(err, 400)
+    return "; ".join(line[:200] for line in lines[:limit])
+
+
 def npu_available() -> bool:
     try:
         import torch

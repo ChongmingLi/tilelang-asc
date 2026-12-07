@@ -9,6 +9,7 @@ when it is enabled, and reports the NPU and toolchain it found.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -114,6 +115,27 @@ def main() -> int:
     elif "tilelang_import_error" not in info:
         rec.warn("bisheng compiler found", info.get("bisheng_error", "not found"), None, "S3 needs bisheng; S2 does not")
 
+    # S3, S4 and S5 all build device code. tilelang's Ascend templates need
+    # the CANN version the repository CI uses (9.3.0); on an older toolkit
+    # every kernel fails in the headers, whatever the pass does.
+    rec.extra["cann_home"] = os.environ.get("ASCEND_TOOLKIT_HOME")
+    if "bisheng" in info and "tilelang_import_error" not in info:
+        try:
+            from cases import stream_load
+
+            source = C.lower_with_trace(stream_load(), {})["artifact"].kernel_source
+            binary = C.device_binary(source)
+            rec.check("device code compiles on this machine", True, "a pass-off kernel builds", {"bytes": binary["bytes"]})
+        except Exception as err:  # noqa: BLE001
+            rec.check(
+                "device code compiles on this machine",
+                False,
+                "a pass-off kernel builds",
+                None,
+                C.compiler_errors(err),
+                "this toolkit cannot compile tilelang's Ascend templates; the CI image uses CANN 9.3.0",
+            )
+
     if info.get("npu_available"):
         name = info.get("npu_name", "")
         if "950" in name or "dav-3510" in name:
@@ -129,7 +151,9 @@ def main() -> int:
         rec.skip("NPU is an Ascend 950", f"no NPU visible ({info.get('torch_error', 'torch.npu.is_available() is False')})")
 
     rec.save(args.out_dir)
-    return C.stage_exit_code(rec)
+    # Exit status 3 tells run_all.sh that no stage can build device code.
+    broken = any(row["check"] == "device code compiles on this machine" and row["status"] == C.STATUS_FAIL for row in rec.rows)
+    return 3 if broken else C.stage_exit_code(rec)
 
 
 if __name__ == "__main__":
