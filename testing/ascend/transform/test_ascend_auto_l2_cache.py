@@ -206,8 +206,10 @@ def test_load_read_twice_keeps_the_default():
     a = tirx.decl_buffer((8 * 64,), "float32", name="A")
     ub = tirx.decl_buffer((64,), "float32", name="ub", scope="shared.dyn")
     bx = tirx.Var("bx", "int32")
-    load = copy(a, ub, src_indices=[bx * 64], src_shape=[64])
-    body = tirx.AttrStmt(_block(bx, 8), "thread_extent", 8, tirx.SeqStmt([load, load]))
+    # Two distinct statements: a traversal visits one shared statement object once.
+    first = copy(a, ub, src_indices=[bx * 64], src_shape=[64])
+    second = copy(a, ub, src_indices=[bx * 64], src_shape=[64])
+    body = tirx.AttrStmt(_block(bx, 8), "thread_extent", 8, tirx.SeqStmt([first, second]))
     assert _modes(_run(kernel(body, buffers=[ub], params=[a]))) == [None, None]
 
 
