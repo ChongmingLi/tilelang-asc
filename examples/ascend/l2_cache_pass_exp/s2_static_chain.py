@@ -55,7 +55,7 @@ def run_case(rec: C.Recorder, case, out_dir: Path, arch_gate: bool, records: dic
     if off_snapshot is None or on_snapshot is None:
         rec.error(f"{name}: IR at the pass point", f"no snapshot after {C.PASS_NAME} or before it, after {point_name}")
         return
-    rec.extra.setdefault("pass_after", next_name)
+    rec.extra.setdefault("ir_compared_after", point_name)
 
     stripped_off = C.strip_l2_annotations(off_snapshot)
     only_annotations = C.modules_equal(C.strip_l2_annotations(on_snapshot), stripped_off)
