@@ -127,13 +127,12 @@ def main() -> int:
             binary = C.device_binary(source)
             rec.check("device code compiles on this machine", True, "a pass-off kernel builds", {"bytes": binary["bytes"]})
         except Exception as err:  # noqa: BLE001
-            rec.check(
+            rec.add(
                 "device code compiles on this machine",
-                False,
+                C.STATUS_FAIL,
                 "a pass-off kernel builds",
                 None,
-                C.compiler_errors(err),
-                "this toolkit cannot compile tilelang's Ascend templates; the CI image uses CANN 9.3.0",
+                C.compiler_errors(err) + " | this toolkit cannot compile tilelang's Ascend templates; the CI image uses CANN 9.3.0",
             )
 
     if info.get("npu_available"):
