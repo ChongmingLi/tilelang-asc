@@ -316,19 +316,21 @@ def lower_with_trace(func, config: dict, target="ascend") -> dict:
 
 
 def same_point_module(off_trace: dict, on_trace: dict):
-    """Pass-off IR at the point where the pass-on run has just finished the pass.
+    """Pass-off IR at the point where the pass-on run is about to run the pass.
 
     The pass is absent from the pass-off pipeline, so the pass-off snapshot is
-    taken after the pass that follows it in the pass-on run.
+    taken after the pass that precedes it in the pass-on run. The pass only
+    annotates, so the pass-on IR after it is compared with that snapshot. The
+    pass that follows it is not suitable: it rewrites control flow.
     """
     order = on_trace["order"]
     if PASS_NAME not in order:
         return None, None
     index = order.index(PASS_NAME)
-    next_name = order[index + 1] if index + 1 < len(order) else None
-    if next_name is None:
+    if index == 0:
         return None, None
-    return off_trace["snapshots"].get(next_name), next_name
+    before_name = order[index - 1]
+    return off_trace["snapshots"].get(before_name), before_name
 
 
 # ---------------------------------------------------------------------------

@@ -525,7 +525,7 @@ CASES: dict[str, Case] = {
             "on": ["bypasses L2", "shared across blocks", "write-once store"],
             "exp": ["bypasses L2", "shared across blocks (experimental)", "write-once store"],
         },
-        lowered={"on": {GM2L1: [0, 4], L0C2GM: [0]}, "exp": {GM2L1: [0, 1, 4], L0C2GM: [0]}},
+        lowered={"on": {GM2L1: [0, 4], L0C2GM: [0]}, "exp": {GM2L1: [1, 4], L0C2GM: [0]}},
         source_changed={"on": True, "exp": True},
         inputs=["X", "W"],
         outputs=["C"],

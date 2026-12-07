@@ -50,10 +50,10 @@ def run_case(rec: C.Recorder, case, out_dir: Path, arch_gate: bool, records: dic
 
     on_trace = traces["on"]
     rec.check(f"{name}: the pipeline inserts the pass", C.PASS_NAME in on_trace["order"], "present", C.PASS_NAME in on_trace["order"])
-    off_snapshot, next_name = C.same_point_module(traces["off"], on_trace)
+    off_snapshot, point_name = C.same_point_module(traces["off"], on_trace)
     on_snapshot = on_trace["snapshots"].get(C.PASS_NAME)
     if off_snapshot is None or on_snapshot is None:
-        rec.error(f"{name}: IR at the pass point", f"no snapshot after {C.PASS_NAME} or after {next_name}")
+        rec.error(f"{name}: IR at the pass point", f"no snapshot after {C.PASS_NAME} or before it, after {point_name}")
         return
     rec.extra.setdefault("pass_after", next_name)
 
@@ -100,7 +100,7 @@ def run_case(rec: C.Recorder, case, out_dir: Path, arch_gate: bool, records: dic
 
     try:
         false_trace = C.lower_with_trace(case.build(), C.variant_config("off", case.l2, enable=False))
-        before = C.strip_l2_annotations(false_trace["snapshots"].get(next_name))
+        before = C.strip_l2_annotations(false_trace["snapshots"].get(point_name))
         untouched = C.PASS_NAME not in false_trace["order"] and C.modules_equal(before, stripped_off)
         rec.check(f"{name}: flag set to False behaves like unset", untouched)
     except Exception as err:  # noqa: BLE001
