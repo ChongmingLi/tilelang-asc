@@ -539,11 +539,16 @@ def modules_equal(a, b) -> bool:
 def device_binary(source: str, arch: str = ARCH, path: Path | None = None) -> dict:
     """Build the device ELF the way the JIT adapter does and fingerprint it.
 
+    Mirrors tilelang_callback_ascend_compile: the template include path, the
+    output format of the binary cache and the same compiler entry point.
     The ELF is also written to ``path`` when given, for disassembly.
     """
+    from tilelang.cache.ascend_binary_cache import AscendBinaryCache
     from tilelang.contrib import bisheng
+    from tilelang.env import TILELANG_TEMPLATE_PATH
 
-    data = bytes(bisheng.compile_ascend(source, "aibin", arch))
+    options = ["-I" + TILELANG_TEMPLATE_PATH]
+    data = bytes(bisheng.compile_ascend(source, AscendBinaryCache.binary_format, arch, options=options))
     if path is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
