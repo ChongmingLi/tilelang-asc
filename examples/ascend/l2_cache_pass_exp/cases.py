@@ -25,8 +25,6 @@ verdict is visible without multi-megabyte inputs. The threshold itself is
 covered by the sweeps at the end of this file, which use the real profile.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 from typing import Any, Callable
 

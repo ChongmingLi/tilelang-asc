@@ -7,9 +7,9 @@
 
 相关源码：
 
-- Python 参数与名称映射：[`tilelang/ascend/language/copy_op.py`](../../tilelang/ascend/language/copy_op.py)
-- 路径默认值与 lowered builtin：[`src/ascend/op/copy.cc`](../../src/ascend/op/copy.cc)
-- 计时接口：[`tilelang/profiler/bench.py`](../../tilelang/profiler/bench.py)、[`tilelang/profiler/msprof.py`](../../tilelang/profiler/msprof.py)
+- Python 参数与名称映射：[`tilelang/ascend/language/copy_op.py`](../../../tilelang/ascend/language/copy_op.py)
+- 路径默认值与 lowered builtin：[`src/ascend/op/copy.cc`](../../../src/ascend/op/copy.cc)
+- 计时接口：[`tilelang/profiler/bench.py`](../../../tilelang/profiler/bench.py)、[`tilelang/profiler/msprof.py`](../../../tilelang/profiler/msprof.py)
 
 目标环境为 Ascend 950（dav-3510）、源码构建的 TileLang Ascend 后端、torch_npu 和 msprof。不同芯片或工具链的合法枚举与默认值应重新核对，不能直接套用本文。
 
@@ -289,3 +289,4 @@ PY
 - 记录失败、跳过和无效样本；不能只保留最快的策略或最快的单次结果。
 - 工作集超过缓存后仍可能因部分命中、并发和调度而出现差异，不应预设曲线必然收敛。
 - store 的时间差同时包含读、写和缓存交互；如需独立 store 成本或驱逐证明，必须增加单独探针和硬件侧证据。
+
