@@ -4,7 +4,7 @@ For every case in ``cases.py`` this script
 
 1. lowers the kernel with ``tl.enable_auto_l2_cache=True`` and captures the IR
    right after ``tl.AutoL2Cache`` and after ``tl.AscendLowerTileOp``;
-2. asserts the ``l2_cache_ctrl_auto`` annotations the pass wrote;
+2. asserts the ``l2_cache_ctrl`` value of every copy after the pass;
 3. asserts the L2 operand of every lowered DMA builtin;
 4. optionally runs the kernel on the NPU and compares against a reference.
 
@@ -37,7 +37,7 @@ from tvm import tirx
 sys.path.insert(0, str(Path(__file__).parent))
 from cases import CASES, N_BIG, Case, all_names  # noqa: E402
 
-AUTO_KEY = "l2_cache_ctrl_auto"
+AUTO_KEY = "l2_cache_ctrl"  # the pass writes into the same annotation as a user hint
 USER_KEY = "l2_cache_ctrl"
 REASON_KEY = "l2_cache_policy_reason"
 ARCH = "dav-3510"
@@ -143,7 +143,8 @@ def check_case(case: Case, out_dir: Path, run_device: bool, torch) -> dict:
         if actual != case.auto:
             fail(f"auto annotations {actual} != expected {case.auto}")
     if case.user is not None:
-        actual_user = [v for v in _annotations(auto_ir, USER_KEY) if v is not None]
+        # The leading copies carry the values the kernel author wrote.
+        actual_user = _annotations(auto_ir, USER_KEY)[: len(case.user)]
         if actual_user != case.user:
             fail(f"user annotations {actual_user} != expected {case.user}")
 
@@ -162,7 +163,8 @@ def check_case(case: Case, out_dir: Path, run_device: bool, torch) -> dict:
     if run_device and case.device:
         try:
             args, reference = _device_inputs(case, torch)
-            kernel = tilelang.compile(case.build(), target="ascend", out_idx=-1)
+            # The pass is opt-in: compile the kernel with it enabled, as the static check above did.
+            kernel = tilelang.compile(case.build(), target="ascend", out_idx=-1, pass_configs={"tl.enable_auto_l2_cache": True, **case.config})
             result = kernel(*args)
             torch.testing.assert_close(result.cpu(), reference.cpu(), rtol=1e-2, atol=1e-2)
             row["notes"].append("device OK")
