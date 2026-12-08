@@ -27,6 +27,29 @@ has_stage() { [[ ",$STAGES," == *",$1,"* ]]; }
 
 cd "$ROOT"
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+
+# Optional: a CANN distribution to use for this run, for example when the
+# container's default is older than the one tilelang's templates need:
+#   CANN_SET_ENV=/data/shared/cann/cann93/cann-9.3.0-beta.1/set_env.sh bash run_all.sh
+if [[ -n "${CANN_SET_ENV:-}" ]]; then
+  # shellcheck disable=SC1090
+  source "$CANN_SET_ENV"
+fi
+
+# Every stage imports tilelang, which loads torch and, when installed, the
+# torch_npu backend. A torch / torch_npu pair that cannot load together aborts
+# the process before any check runs, leaving only a C++ stack trace, so the
+# interpreter is named and tested first.
+echo "python: $("$PY" -c 'import sys; print(sys.executable)')"
+if ! "$PY" -c "import tilelang" >/dev/null 2>&1; then
+  echo "ERROR: this interpreter cannot import tilelang (see the torch and torch_npu versions below)." >&2
+  echo "       torch:     $("$PY" -c 'import torch; print(torch.__version__)' 2>/dev/null || echo unknown)" >&2
+  echo "       torch_npu: $("$PY" -c 'import torch_npu; print(torch_npu.__version__)' 2>/dev/null || echo 'not importable')" >&2
+  echo "       Pick an interpreter whose torch and torch_npu load together, for example:" >&2
+  echo "       PYTHON=\$HOME/venvs/tilelang-asc/bin/python bash $0" >&2
+  exit 2
+fi
+
 mkdir -p "$OUT_DIR/logs"
 : > "$OUT_DIR/stage_status.txt"
 declare -A RC

@@ -129,6 +129,8 @@ STAGES=5     bash examples/ascend/l2_cache_pass_exp/run_all.sh   # 性能
 | `L2EXP_IGNORE_STATIC=1` | 即使 S2/S3 失败也继续跑设备阶段（默认会跳过） |
 | `L2EXP_PERF_ARGS` | 传给 `s5_perf.py` 的额外参数，例如 `"--samples 5 --group ab"` |
 | `STAGE_TIMEOUT` | 单个阶段的超时秒数，默认 5400 |
+| `PYTHON` | 运行各阶段的 Python 解释器，默认 `python3` |
+| `CANN_SET_ENV` | 某个 CANN 版本的 `set_env.sh` 路径，设置后脚本会先 source 它 |
 
 单个阶段也可以直接运行，例如：
 
@@ -253,6 +255,7 @@ ELF 保存在 `<out>/bin/<用例>.<变体>.aibin`，需要在指令层面确认�
 | 现象 | 可能原因与处理 |
 |---|---|
 | S0 报 tilelang 不在本仓库内 | 从仓库根目录运行，或设置 `PYTHONPATH=$PWD` |
+| 一启动就退出，提示解释器无法导入 tilelang | 当前 Python 环境里的 `torch` 与 `torch_npu` 无法一起加载（单独执行 `python -c "import torch_npu"` 也会崩溃）。用 `PYTHON=` 指定一个可用的解释器，例如 `PYTHON=$HOME/venvs/tilelang-asc/bin/python` |
 | S0 报“设备代码不可编译”，S3–S5 被跳过 | 容器里的 CANN 版本过旧，换用 CI 同版本的镜像后重新运行 |
 | `Cannot find ... tl.transform.AutoL2Cache` | 新增的 `.cc` 没有编入：删除 `build/` 后重新 configure 并编译 |
 | S2 某个用例的决策与期望不符，但其他用例正常 | 打开该用例的 verbose 原因，对照 `Classify` 的判定顺序看它被分到了哪一类 |
