@@ -113,7 +113,7 @@ def group_ab(rec: C.Recorder, args, torch) -> None:
     except Exception as err:  # noqa: BLE001
         rec.error(f"{label}: compile", C.describe_exception(err, 900))
         return
-    operands = {name: _operands(kernel) for kernel, name in kernels.items()}
+    operands = {name: _operands(kernel) for name, kernel in kernels.items()}
     rec.extra["ab"] = {"operands": operands}
     rec.check(f"{label}: the pass chooses the manual mode 4", operands["on"] == operands["manual_4"], operands["manual_4"], operands["on"])
     rec.check(f"{label}: pass-off equals manual mode 0", operands["off"] == operands["manual_0"], operands["manual_0"], operands["off"])

@@ -34,25 +34,33 @@ def _random(shape: list[int], dtype, torch):
 def _tensors(func, case, torch, names: list[str]) -> dict:
     """Fresh tensors for the buffer parameters named in ``names``."""
     tensors = {}
-    for param in func.params:
-        if param.name not in names:
+    for _, buffer in func.buffer_map.items():
+        if buffer.name not in names:
             continue
-        buffer = func.buffer_map[param]
         shape = [int(dim) for dim in buffer.shape]
         dtype = getattr(torch, str(buffer.dtype))
-        if param.name in case.outputs:
-            tensors[param.name] = torch.zeros(shape, dtype=dtype, device="npu")
+        if buffer.name in case.outputs:
+            tensors[buffer.name] = torch.zeros(shape, dtype=dtype, device="npu")
         else:
-            tensors[param.name] = _random(shape, dtype, torch)
+            tensors[buffer.name] = _random(shape, dtype, torch)
     return tensors
 
 
 def _call_args(func, case, values: dict) -> list:
+    # A buffer parameter is the handle of its buffer (X -> X_handle); the
+    # case names buffers, so match on the buffer. Other parameters are scalars.
+    buffers = dict(func.buffer_map.items())
     args = []
     for param in func.params:
-        if param.name not in values:
-            raise ValueError(f"no value for parameter {param.name}; add it to the case inputs or scalars")
-        args.append(values[param.name])
+        if param in buffers:
+            name = buffers[param].name
+            if name not in values:
+                raise ValueError(f"buffer {name} of the kernel is neither an input nor an output of the case")
+        else:
+            name = param.name.removesuffix("_handle")
+            if name not in values:
+                raise ValueError(f"no value for scalar parameter {param.name}; add it to the case scalars")
+        args.append(values[name])
     return args
 
 
