@@ -40,10 +40,45 @@ GROUPS = ("ab", "threshold", "operators")
 THRESHOLD_MIB = 32  # the default profile bypasses from 32 MiB per site
 
 
+# do_bench backend of the cold timings; select_cold_backend() lowers it to
+# "event" on a machine where msprof reports no kernel.
+COLD_BACKEND = "msprof"
+
+
 def cold_ms(fn, flush_mb: int, warmup: int, repeat: int) -> float:
     from tilelang.profiler import do_bench
 
-    return float(do_bench(fn, backend="msprof", _n_warmup=warmup, _n_repeat=repeat, cache_size=flush_mb))
+    return float(do_bench(fn, backend=COLD_BACKEND, _n_warmup=warmup, _n_repeat=repeat, cache_size=flush_mb))
+
+
+def select_cold_backend(rec: C.Recorder, args, torch) -> None:
+    """Use msprof when it returns data on this machine, otherwise NPU events.
+
+    msprof timing needs profiler metrics that some toolchains do not provide;
+    it then reports no kernel at all. Event timing works everywhere but
+    includes the launch overhead of a few microseconds in every sample.
+    """
+    global COLD_BACKEND
+    from tilelang.profiler import do_bench
+
+    probe = torch.zeros(1 << 22, dtype=torch.int32, device="npu")
+    reader = lambda: probe.view(-1, 4096).sum(dim=1, dtype=probe.dtype)  # noqa: E731
+    try:
+        ms = float(do_bench(reader, backend="msprof", _n_warmup=1, _n_repeat=2, cache_size=args.flush_mb))
+        works = math.isfinite(ms) and ms > 0
+    except Exception as err:  # noqa: BLE001
+        works, ms = False, C.describe_exception(err, 200)
+    if works:
+        rec.check("cold timing method", True, "msprof", "msprof")
+    else:
+        COLD_BACKEND = "event"
+        rec.warn(
+            "cold timing method",
+            "msprof",
+            "event (every sample includes the launch overhead)",
+            f"msprof returned no kernel time on this machine: {ms}",
+        )
+    rec.extra["cold_timing"] = COLD_BACKEND
 
 
 def warm_pair(preload, fn, flush_mb: int, repeat: int) -> dict:
@@ -299,6 +334,7 @@ def main() -> int:
     unknown = groups - set(GROUPS)
     if unknown:
         rec.error("groups", f"unknown groups {sorted(unknown)}; choose from {list(GROUPS)}")
+    select_cold_backend(rec, args, torch)
     runners = {"ab": group_ab, "threshold": group_threshold, "operators": group_operators}
     for group in GROUPS:
         if group in groups:
