@@ -44,7 +44,9 @@ def _copy_stream(n: int, blocks: int = BLOCKS, tile: int = TILE, iterations: int
                 begin = (step * blocks + bx) * tile
                 T.copy(A[begin : begin + tile], a, l2_cache_ctrl=ctrl_a)
                 T.copy(B[begin : begin + tile], b, l2_cache_ctrl=ctrl_b)
-                with T.SimtVF(threads=256):
+                # 2048 threads as in example_vecadd; with 256 threads half of the
+                # elements came out wrong with and without the pass.
+                with T.SimtVF(threads=2048):
                     for i in T.Parallel(tile):
                         c[i] = a[i] + b[i]
                 T.copy(c, C[begin : begin + tile])
