@@ -39,14 +39,15 @@ def _copy_stream(n: int, blocks: int = BLOCKS, tile: int = TILE, iterations: int
         with T.Kernel(blocks) as bx:
             a = T.alloc_shared((tile,), DTYPE)
             b = T.alloc_shared((tile,), DTYPE)
+            c = T.alloc_shared((tile,), DTYPE)
             for step in T.serial(iterations):
                 begin = (step * blocks + bx) * tile
                 T.copy(A[begin : begin + tile], a, l2_cache_ctrl=ctrl_a)
                 T.copy(B[begin : begin + tile], b, l2_cache_ctrl=ctrl_b)
                 with T.SimtVF(threads=256):
                     for i in T.Parallel(tile):
-                        a[i] = a[i] + b[i]
-                T.copy(a, C[begin : begin + tile])
+                        c[i] = a[i] + b[i]
+                T.copy(c, C[begin : begin + tile])
 
     return main
 
@@ -226,6 +227,7 @@ CASES: dict[str, Case] = {
         name="stream_vecadd",
         build=lambda: _copy_stream(N_BIG),
         auto=[4, 4, None],
+config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass from 256 KiB
         builtin={"tl.ascend_copy_gm_to_ubuf": [4, 4], "tl.ascend_copy_ubuf_to_gm": [4]},
         device=True,
         note="A/B are one-pass streams -> NOTALLOC_KEEP(4); C store keeps its default 4",
@@ -271,6 +273,7 @@ CASES: dict[str, Case] = {
         build=lambda: _local_var(N_BIG),
         auto=[4, None],
         builtin={"tl.ascend_copy_gm_to_ubuf": [4], "tl.ascend_copy_ubuf_to_gm": [4]},
+config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass from 256 KiB
         device=True,
         note="Scalar-cell tile origin is inlined -> still proven streaming",
     ),
@@ -278,6 +281,7 @@ CASES: dict[str, Case] = {
         name="explicit_user",
         build=lambda: _copy_stream(N_BIG, ctrl_a=1),
         auto=[1, 4, None],
+config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass from 256 KiB
         user=[1],
         builtin={"tl.ascend_copy_gm_to_ubuf": [1, 4], "tl.ascend_copy_ubuf_to_gm": [4]},
         device=True,
@@ -314,10 +318,10 @@ CASES: dict[str, Case] = {
     "gemm_gm2l1": Case(
         name="gemm_gm2l1",
         build=_gemm_gm2l1,
-        auto=[4, None, None],
-        builtin={"tl.ascend_copy_gm_to_cbuf": [4, 0], "tl.ascend_copy_matrix_cc_to_gm": [0]},
+        auto=[None, None, None],
+        builtin={"tl.ascend_copy_gm_to_cbuf": [0, 0], "tl.ascend_copy_matrix_cc_to_gm": [0]},
         device=True,
-        note="A rows are streamed per block (4); W is shared by all blocks (0); fixpipe store default 0",
+        note="Every block reads all of X and W (shared across blocks, default 0); fixpipe store default 0",
     ),
 }
 
