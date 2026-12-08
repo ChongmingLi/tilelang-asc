@@ -322,8 +322,11 @@ def lower_with_trace(func, config: dict, target="ascend") -> dict:
             order.append(str(name))
             snapshots.setdefault(str(name), mod)
 
+    # tilelang.lower does not enter a target context by itself, which the
+    # layout inference of some regions requires; tilelang.compile does.
     with tvm.transform.PassContext(config=dict(config), instruments=[Capture()]):
-        artifact = tilelang.lower(func, target=target)
+        with tvm.target.Target(target):
+            artifact = tilelang.lower(func, target=target)
     return {"artifact": artifact, "order": order, "snapshots": snapshots}
 
 
