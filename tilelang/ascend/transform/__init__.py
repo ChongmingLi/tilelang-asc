@@ -296,6 +296,61 @@ def MergeUBAllocations(align_bytes: int = 16, disable_reuse: bool = False):
     return _ffi_api.MergeUBAllocations(align_bytes, disable_reuse)  # type: ignore
 
 
+def AutoL2Cache(arch: str):
+    """Select the L2 cache mode of Ascend DMA copies from their access pattern.
+
+    Runs right after :func:`AscendInsertOOBPadding`. Each GM access site whose
+    reuse the pass can prove is classified, and a copy that carries no
+    ``l2_cache_ctrl`` receives the verdict in that annotation, which copy
+    lowering already reads. Only a proven one-pass GM load changes the
+    generated code (``NOTALLOC_KEEP`` once its footprint reaches the bypass
+    threshold); every other verdict keeps the path default.
+
+    The pass itself always runs. The pipeline inserts it only when
+    ``PassConfigKey.TL_ENABLE_AUTO_L2_CACHE`` is set, and an arch without a
+    verified hardware profile (anything but ``"dav-3510"``) leaves the
+    IRModule unchanged.
+
+    Parameters
+    ----------
+    arch : str
+        NPU arch of the target, as resolved by
+        ``tilelang.contrib.bisheng.get_target_npu_arch``.
+
+    Returns
+    -------
+    fpass : tvm.transform.Pass
+        The result pass
+    """
+    return _ffi_api.AutoL2Cache(arch)  # type: ignore
+
+
+def L2DecideCachePolicyMode(
+    route: int, is_load: bool, access_class: int, total_bytes: int, l2_capacity_bytes: int, experimental: bool
+):
+    """Cache mode the AutoL2Cache policy selects for one access summary, or -1
+    when it records none. Exposes the policy without IR for tests and probes.
+
+    ``route`` and ``access_class`` are the ordinal values of the C++ enums
+    ``L2Route`` (none, GM->UB, GM->L1, UB->GM, L0C->GM) and ``L2AccessClass``
+    (explicit, unknown, streaming, shared across blocks, reuse possible, write
+    once, write then read). ``total_bytes`` is a lower bound, -1 when unknown.
+    The legal modes are those of dav-3510.
+    """
+    return _ffi_api.L2DecideCachePolicyMode(
+        route, is_load, access_class, total_bytes, l2_capacity_bytes, experimental
+    )  # type: ignore
+
+
+def L2DecideCachePolicyReason(
+    route: int, is_load: bool, access_class: int, total_bytes: int, l2_capacity_bytes: int, experimental: bool
+):
+    """Reason the AutoL2Cache policy attaches to a verdict; see
+    :func:`L2DecideCachePolicyMode` for the arguments."""
+    return _ffi_api.L2DecideCachePolicyReason(
+        route, is_load, access_class, total_bytes, l2_capacity_bytes, experimental
+    )  # type: ignore
+
 def MarkScalarDcacheBypass():
     """Rewrite scalar global buffer accesses to use dcache bypass intrinsics
     for buffers that have writes (scalar BufferStore or MTE copy). Pure-read
@@ -340,6 +395,9 @@ __all__ = [
     "AscendLowerTileOp",
     "AssignCore",
     "AutoSchedule",
+    "AutoL2Cache",
+    "L2DecideCachePolicyMode",
+    "L2DecideCachePolicyReason",
     "InsertSync",
     "LowerScheduledTIR",
     "EstimateLatency",
