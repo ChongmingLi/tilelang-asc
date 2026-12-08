@@ -16,8 +16,6 @@ Usage (repository root, NPU available):
     python examples/ascend/auto_l2_cache/bench.py --group stream --n 1073741824 --repeat 20
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 import sys

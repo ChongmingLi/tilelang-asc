@@ -22,8 +22,6 @@ Usage (repository root, Ascend backend built):
     python examples/ascend/auto_l2_cache/e2e_check.py --case stream_vecadd,gemm_gm2l1
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 import sys

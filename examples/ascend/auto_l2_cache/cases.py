@@ -16,8 +16,6 @@ Conventions
 * ``device`` also run the kernel on the NPU and compare against a reference.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
