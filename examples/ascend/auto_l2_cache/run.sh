@@ -96,9 +96,13 @@ fi
 # ---------------------------------------------------------------------------
 if [[ "${SKIP_FULLCHAIN}" == "0" ]]; then
   log "existing probe: example_l2_cache_full_chain.py (env,lower,codegen)"
-  python3 examples/ascend/example_l2_cache_full_chain.py \
-    --stage env,lower,codegen --out-dir "${OUT_DIR}/full_chain" \
-    | tee "${OUT_DIR}/full_chain.log"
+  PROBE=examples/ascend/l2_cache_chain_exp/example_l2_cache_full_chain.py
+  if [[ -f "${PROBE}" ]]; then
+    python3 "${PROBE}" --stage env,lower,codegen --out-dir "${OUT_DIR}/full_chain" \
+      | tee "${OUT_DIR}/full_chain.log"
+  else
+    echo "  skipped: ${PROBE} not found"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

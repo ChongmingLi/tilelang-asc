@@ -8,8 +8,8 @@ writes*, not about hardware timing.
 
 Conventions
 -----------
-* ``auto``   expected ``l2_cache_ctrl_auto`` per ``tl.tileop.ascend_copy`` in
-  statement order.  ``None`` means "no annotation" (the path default).
+* ``auto``   expected ``l2_cache_ctrl`` per ``tl.tileop.ascend_copy`` in
+  statement order, after the pass.  ``None`` means "no annotation" (the path default).
 * ``user``   expected explicit ``l2_cache_ctrl`` values, same order.
 * ``builtin`` lowered DMA builtin -> expected L2 operand values, same order.
   Indices: gm2ub=8, ub2gm=5, gm2l1=4, l0c2gm=7.
@@ -278,7 +278,7 @@ CASES: dict[str, Case] = {
     "explicit_user": Case(
         name="explicit_user",
         build=lambda: _copy_stream(N_BIG, ctrl_a=1),
-        auto=[None, 4, None],
+        auto=[1, 4, None],
         user=[1],
         builtin={"tl.ascend_copy_gm_to_ubuf": [1, 4], "tl.ascend_copy_ubuf_to_gm": [4]},
         device=True,
