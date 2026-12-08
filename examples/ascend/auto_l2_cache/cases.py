@@ -227,7 +227,7 @@ CASES: dict[str, Case] = {
         name="stream_vecadd",
         build=lambda: _copy_stream(N_BIG),
         auto=[4, 4, None],
-config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass from 256 KiB
+        config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass from 256 KiB
         builtin={"tl.ascend_copy_gm_to_ubuf": [4, 4], "tl.ascend_copy_ubuf_to_gm": [4]},
         device=True,
         note="A/B are one-pass streams -> NOTALLOC_KEEP(4); C store keeps its default 4",
@@ -273,7 +273,7 @@ config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass from 256 
         build=lambda: _local_var(N_BIG),
         auto=[4, None],
         builtin={"tl.ascend_copy_gm_to_ubuf": [4], "tl.ascend_copy_ubuf_to_gm": [4]},
-config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass from 256 KiB
+        config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass from 256 KiB
         device=True,
         note="Scalar-cell tile origin is inlined -> still proven streaming",
     ),
@@ -281,7 +281,7 @@ config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass from 256 
         name="explicit_user",
         build=lambda: _copy_stream(N_BIG, ctrl_a=1),
         auto=[1, 4, None],
-config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass from 256 KiB
+        config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass from 256 KiB
         user=[1],
         builtin={"tl.ascend_copy_gm_to_ubuf": [1, 4], "tl.ascend_copy_ubuf_to_gm": [4]},
         device=True,
