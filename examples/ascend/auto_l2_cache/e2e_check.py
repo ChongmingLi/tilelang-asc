@@ -195,9 +195,9 @@ def check_opt_in() -> dict:
     from cases import _copy_stream, N_BIG
 
     with tvm.transform.PassContext(config={}):
-        baseline = _lower(_copy_stream(N_BIG), target="ascend").device_mod
+        baseline = _lower(_copy_stream(N_BIG)).device_mod
     with tvm.transform.PassContext(config={"tl.enable_auto_l2_cache": False}):
-        same = _lower(_copy_stream(N_BIG), target="ascend").device_mod
+        same = _lower(_copy_stream(N_BIG)).device_mod
     try:
         tvm.ir.assert_structural_equal(baseline, same)
         return {"case": "opt_in_disabled", "status": "OK", "note": "IR identical with flag unset"}
