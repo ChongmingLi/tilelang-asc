@@ -37,6 +37,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 cd "${ROOT}"
+export PYTHONPATH="${ROOT}${PYTHONPATH:+:$PYTHONPATH}"
 mkdir -p "${OUT_DIR}"
 
 log() { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
@@ -44,24 +45,35 @@ log() { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
 # ---------------------------------------------------------------------------
 # 0. environment
 # ---------------------------------------------------------------------------
+PY="${PYTHON:-python3}"
+
 log "environment"
-if [[ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
-  # shellcheck disable=SC1091
-  source /usr/local/Ascend/ascend-toolkit/set_env.sh || true
+# Optional: the CANN distribution to use, for when the container default is
+# older than the one tilelang's templates need:
+#   CANN_SET_ENV=/data/shared/cann/cann93/cann-9.3.0-beta.1/set_env.sh bash run.sh
+if [[ -n "${CANN_SET_ENV:-}" ]]; then
+  # shellcheck disable=SC1090
+  source "${CANN_SET_ENV}"
+fi
+# The stages import tilelang, which loads torch and torch_npu; a pair that
+# cannot load together aborts before any check runs, so test it first.
+if ! "$PY" -c "import tilelang" >/dev/null 2>&1; then
+  echo "ERROR: '$PY' cannot import tilelang; pick another interpreter with PYTHON=/path/to/python" >&2
+  exit 2
 fi
 export ASCEND_NPU_ARCH="${ASCEND_NPU_ARCH:-dav-3510}"
 echo "  repo           : ${ROOT}"
 echo "  ASCEND_NPU_ARCH: ${ASCEND_NPU_ARCH}"
-echo "  python         : $(command -v python3 || command -v python)"
+echo "  python         : $("${PY}" -c 'import sys; print(sys.executable)')"
 echo "  bisheng        : $(command -v bisheng || echo '<not found>')"
 echo "  msprof         : $(command -v msprof || echo '<not found>')"
 
 if [[ "${BUILD}" == "1" ]]; then
   log "build (pip install -e .)"
-  python3 -m pip install -e . -v --no-build-isolation
+  "${PY}" -m pip install -e . -v --no-build-isolation
 fi
 
-python3 - <<'PY'
+"${PY}" - <<'PY'
 import sys
 try:
     import tilelang
@@ -77,7 +89,7 @@ if not ascend_backend_compiled():
 PY
 
 NPU_OK=0
-if python3 -c 'import torch, torch_npu; raise SystemExit(0 if torch.npu.is_available() else 1)' >/dev/null 2>&1; then
+if "${PY}" -c 'import torch, torch_npu; raise SystemExit(0 if torch.npu.is_available() else 1)' >/dev/null 2>&1; then
   NPU_OK=1
 fi
 echo "  NPU available  : ${NPU_OK}"
@@ -87,7 +99,7 @@ echo "  NPU available  : ${NPU_OK}"
 # ---------------------------------------------------------------------------
 if [[ "${SKIP_PYTEST}" == "0" ]]; then
   log "pytest: testing/ascend/transform/test_ascend_auto_l2_cache.py"
-  python3 -m pytest testing/ascend/transform/test_ascend_auto_l2_cache.py -x -q \
+  "${PY}" -m pytest testing/ascend/transform/test_ascend_auto_l2_cache.py -x -q \
     --junitxml "${OUT_DIR}/pytest_auto_l2_cache.xml" | tee "${OUT_DIR}/pytest_auto_l2_cache.log"
 fi
 
@@ -98,7 +110,7 @@ if [[ "${SKIP_FULLCHAIN}" == "0" ]]; then
   log "existing probe: example_l2_cache_full_chain.py (env,lower,codegen)"
   PROBE=examples/ascend/l2_cache_chain_exp/example_l2_cache_full_chain.py
   if [[ -f "${PROBE}" ]]; then
-    python3 "${PROBE}" --stage env,lower,codegen --out-dir "${OUT_DIR}/full_chain" \
+    "${PY}" "${PROBE}" --stage env,lower,codegen --out-dir "${OUT_DIR}/full_chain" \
       | tee "${OUT_DIR}/full_chain.log"
   else
     echo "  skipped: ${PROBE} not found"
@@ -110,7 +122,7 @@ fi
 # ---------------------------------------------------------------------------
 if [[ "${SKIP_E2E}" == "0" ]]; then
   log "e2e static checks (annotations + lowered DMA operands)"
-  python3 examples/ascend/auto_l2_cache/e2e_check.py --out-dir "${OUT_DIR}/e2e" \
+  "${PY}" examples/ascend/auto_l2_cache/e2e_check.py --out-dir "${OUT_DIR}/e2e" \
     | tee "${OUT_DIR}/e2e_static.log"
 fi
 
@@ -119,7 +131,7 @@ fi
 # ---------------------------------------------------------------------------
 if [[ "${DEVICE}" == "1" && "${NPU_OK}" == "1" ]]; then
   log "e2e device correctness"
-  python3 examples/ascend/auto_l2_cache/e2e_check.py --device --out-dir "${OUT_DIR}/e2e_device" \
+  "${PY}" examples/ascend/auto_l2_cache/e2e_check.py --device --out-dir "${OUT_DIR}/e2e_device" \
     | tee "${OUT_DIR}/e2e_device.log"
 fi
 
@@ -128,7 +140,7 @@ fi
 # ---------------------------------------------------------------------------
 if [[ "${SKIP_BENCH}" == "0" && "${NPU_OK}" == "1" ]]; then
   log "performance A/B (stream / reuse / threshold)"
-  python3 examples/ascend/auto_l2_cache/bench.py --out-dir "${OUT_DIR}/bench" \
+  "${PY}" examples/ascend/auto_l2_cache/bench.py --out-dir "${OUT_DIR}/bench" \
     | tee "${OUT_DIR}/bench.log"
 fi
 
@@ -136,7 +148,7 @@ fi
 # 6. summary
 # ---------------------------------------------------------------------------
 log "summary"
-OUT_DIR="${OUT_DIR}" python3 - <<'PY'
+OUT_DIR="${OUT_DIR}" "${PY}" - <<'PY'
 import json
 import os
 from pathlib import Path

@@ -1,6 +1,8 @@
 """Performance A/B for the AutoL2Cache pass on Ascend (A5).
 
-Three measurements, all with a full L2 flush between repetitions:
+Three measurements, all with a full L2 flush between repetitions. Timings
+come from msprof where it reports kernel time; on a machine where it does
+not, NPU events are used instead and the report says so.
 
 * **stream**    large one-pass vector add.  ``on`` should match the manual
   NOTALLOC_KEEP policy and beat the default NORMAL_FIRST_VICTIM.
@@ -22,91 +24,93 @@ import sys
 from pathlib import Path
 
 import tilelang
-from tilelang import tvm
-from tilelang.profiler import do_bench
 
 sys.path.insert(0, str(Path(__file__).parent))
 from cases import N_BIG, N_SMALL, _copy_stream, _reuse  # noqa: E402
 
 DEFAULT_STREAM_N = 2**30  # 4 GiB per fp32 tensor
 
+# do_bench backend of the timings; select_timing() lowers it to "event" on a
+# machine where msprof reports no kernel.
+TIMING = "msprof"
+
+
+def select_timing(args) -> str:
+    """Use msprof when it returns data on this machine, otherwise NPU events."""
+    global TIMING
+    import torch
+    from tilelang.profiler import do_bench
+
+    probe = torch.zeros(1 << 22, dtype=torch.int32, device="npu")
+    reader = lambda: probe.view(-1, 4096).sum(dim=1, dtype=probe.dtype)  # noqa: E731
+    try:
+        ms = float(do_bench(reader, backend="msprof", _n_warmup=1, _n_repeat=2, cache_size=args.flush_mb))
+        works = ms > 0
+    except Exception:  # noqa: BLE001 - any failure means msprof cannot be used here
+        works = False
+    if not works:
+        TIMING = "event"
+    note = "" if works else " (msprof reported no kernel; every sample includes the launch overhead)"
+    print(f"timing: {TIMING}{note}")
+    return TIMING
+
+
+def time_ms(fn, args) -> float:
+    """Median milliseconds of one launch; the L2 is flushed before each repetition."""
+    from tilelang.profiler import do_bench
+
+    return float(do_bench(fn, backend=TIMING, _n_warmup=args.warmup, _n_repeat=args.repeat, cache_size=args.flush_mb))
+
+
+def _measure(group, configs, inputs, out_idx, args, bytes_moved) -> list[dict]:
+    """Time every configuration of one group; the pass configuration also reaches the kernel cache."""
+    rows = []
+    for name, (config, build) in configs.items():
+        kernel = tilelang.compile(build(), target="ascend", out_idx=out_idx, pass_configs=config)
+        ms = time_ms(lambda: kernel(*inputs), args)
+        gbps = bytes_moved / (ms * 1e6)
+        rows.append({"group": group, "config": name, "us": round(ms * 1000, 2), "gbps": round(gbps, 1), "timing": TIMING})
+        print(f"  {group}/{name:<12} {ms * 1000:8.1f} us  {gbps:7.1f} GB/s")
+    return rows
+
 
 def _bench_group_stream(torch, args) -> list[dict]:
     n = args.n
-    a = torch.randn(n, device="npu")
-    b = torch.randn(n, device="npu")
-    rows = []
+    inputs = (torch.randn(n, device="npu"), torch.randn(n, device="npu"))
+    on = {"tl.enable_auto_l2_cache": True}
     configs = {
         "off": ({}, lambda: _copy_stream(n)),
-        "on": ({"tl.enable_auto_l2_cache": True}, lambda: _copy_stream(n)),
+        "on": (on, lambda: _copy_stream(n)),
         "manual_fv": ({}, lambda: _copy_stream(n, ctrl_a=0, ctrl_b=0)),
         "manual_lv": ({}, lambda: _copy_stream(n, ctrl_a=1, ctrl_b=1)),
         "manual_keep": ({}, lambda: _copy_stream(n, ctrl_a=4, ctrl_b=4)),
     }
-    for name, (config, build) in configs.items():
-        with tvm.transform.PassContext(config=config):
-            kernel = tilelang.compile(build(), target="ascend", out_idx=-1)
-        ms = do_bench(
-            lambda: kernel(a, b),
-            backend="msprof",
-            _n_warmup=args.warmup,
-            _n_repeat=args.repeat,
-            cache_size=args.flush_mb,
-        )
-        gbps = 3 * n * 4 / (ms * 1e6)
-        rows.append({"group": "stream", "config": name, "us": round(ms * 1000, 2), "gbps": round(gbps, 1)})
-        print(f"  stream/{name:<12} {ms * 1000:8.1f} us  {gbps:7.1f} GB/s")
-    return rows
+    # Two inputs are read and one output is written.
+    return _measure("stream", configs, inputs, -1, args, 3 * n * 4)
 
 
 def _bench_group_reuse(torch, args) -> list[dict]:
-    x = torch.randn(N_BIG, device="npu")
-    rows = []
+    inputs = (torch.randn(N_BIG, device="npu"),)
+    on = {"tl.enable_auto_l2_cache": True}
     configs = {
         "off": ({}, lambda: _reuse(N_BIG)),
-        "on": ({"tl.enable_auto_l2_cache": True}, lambda: _reuse(N_BIG)),
+        "on": (on, lambda: _reuse(N_BIG)),
         "manual_fv": ({}, lambda: _reuse(N_BIG, ctrl=0)),
         "manual_lv": ({}, lambda: _reuse(N_BIG, ctrl=1)),
         "manual_keep": ({}, lambda: _reuse(N_BIG, ctrl=4)),
     }
-    for name, (config, build) in configs.items():
-        with tvm.transform.PassContext(config=config):
-            kernel = tilelang.compile(build(), target="ascend", out_idx=None)
-        ms = do_bench(
-            lambda: kernel(x),
-            backend="msprof",
-            _n_warmup=args.warmup,
-            _n_repeat=args.repeat,
-            cache_size=args.flush_mb,
-        )
-        gbps = 32 * 4 * N_BIG * 4 / (ms * 1e6)
-        rows.append({"group": "reuse", "config": name, "us": round(ms * 1000, 2), "gbps": round(gbps, 1)})
-        print(f"  reuse/{name:<12} {ms * 1000:8.1f} us  {gbps:7.1f} GB/s")
-    return rows
+    # 32 blocks read the whole working set in 4 passes.
+    return _measure("reuse", configs, inputs, None, args, 32 * 4 * N_BIG * 4)
 
 
 def _bench_group_threshold(torch, args) -> list[dict]:
-    a = torch.randn(N_SMALL, device="npu")
-    b = torch.randn(N_SMALL, device="npu")
-    rows = []
+    inputs = (torch.randn(N_SMALL, device="npu"), torch.randn(N_SMALL, device="npu"))
+    on = {"tl.enable_auto_l2_cache": True}
     configs = {
         "off": ({}, lambda: _copy_stream(N_SMALL, tile=1024)),
-        "on": ({"tl.enable_auto_l2_cache": True}, lambda: _copy_stream(N_SMALL, tile=1024)),
+        "on": (on, lambda: _copy_stream(N_SMALL, tile=1024)),
     }
-    for name, (config, build) in configs.items():
-        with tvm.transform.PassContext(config=config):
-            kernel = tilelang.compile(build(), target="ascend", out_idx=-1)
-        ms = do_bench(
-            lambda: kernel(a, b),
-            backend="msprof",
-            _n_warmup=args.warmup,
-            _n_repeat=args.repeat,
-            cache_size=args.flush_mb,
-        )
-        gbps = 3 * N_SMALL * 4 / (ms * 1e6)
-        rows.append({"group": "threshold", "config": name, "us": round(ms * 1000, 2), "gbps": round(gbps, 1)})
-        print(f"  threshold/{name:<12} {ms * 1000:8.1f} us  {gbps:7.1f} GB/s")
-    return rows
+    return _measure("threshold", configs, inputs, -1, args, 3 * N_SMALL * 4)
 
 
 def main() -> int:
@@ -128,6 +132,7 @@ def main() -> int:
         raise SystemExit("no NPU visible")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    select_timing(args)
     rows = []
     groups = {g.strip() for g in args.group.split(",") if g.strip()}
 
@@ -153,17 +158,17 @@ def main() -> int:
         g = by_group["stream"]
         if "on" in g and "manual_keep" in g and "off" in g:
             print(f"  stream: on={g['on']['gbps']} GB/s, manual_keep={g['manual_keep']['gbps']} GB/s, off={g['off']['gbps']} GB/s")
-            print("  expect: on ≈ manual_keep > off (bypassing L2 for one-pass data)")
+            print("  expect: on ~= manual_keep > off (bypassing L2 for one-pass data)")
     if "reuse" in by_group:
         g = by_group["reuse"]
         if "on" in g and "off" in g:
             print(f"  reuse: on={g['on']['gbps']} GB/s, off={g['off']['gbps']} GB/s")
-            print("  expect: on ≈ off (pass writes nothing for reuse)")
+            print("  expect: on ~= off (pass writes nothing for reuse)")
     if "threshold" in by_group:
         g = by_group["threshold"]
         if "on" in g and "off" in g:
             print(f"  threshold: on={g['on']['gbps']} GB/s, off={g['off']['gbps']} GB/s")
-            print("  expect: on ≈ off (footprint below L2/4, no bypass)")
+            print("  expect: on ~= off (footprint below L2/4, no bypass)")
 
     print(f"\nreport: {report.resolve()}")
     return 0
