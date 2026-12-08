@@ -30,7 +30,7 @@ TILE = 8192  # 32 KiB fp32 tile
 DTYPE = "float32"
 
 
-def _copy_stream(n: int, blocks: int = BLOCKS, tile: int = TILE, iterations: int = 1, ctrl_a=None, ctrl_b=None):
+def _copy_stream(n: int, blocks: int = BLOCKS, tile: int = TILE, iterations=None, ctrl_a=None, ctrl_b=None):
     """A/B are read once per block, on disjoint slices -> streaming."""
     iterations = n // (blocks * tile) if iterations is None else iterations
 
@@ -44,8 +44,6 @@ def _copy_stream(n: int, blocks: int = BLOCKS, tile: int = TILE, iterations: int
                 begin = (step * blocks + bx) * tile
                 T.copy(A[begin : begin + tile], a, l2_cache_ctrl=ctrl_a)
                 T.copy(B[begin : begin + tile], b, l2_cache_ctrl=ctrl_b)
-                # 2048 threads as in example_vecadd; with 256 threads half of the
-                # elements came out wrong with and without the pass.
                 with T.SimtVF(threads=2048):
                     for i in T.Parallel(tile):
                         c[i] = a[i] + b[i]
