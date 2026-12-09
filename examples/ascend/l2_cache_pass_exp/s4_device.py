@@ -145,6 +145,9 @@ def main() -> int:
         rec.save(args.out_dir)
         return 0
     C.use_repo_tilelang()
+    # A cached binary may predate the native pass build being validated.
+    C.tilelang().disable_cache()
+    rec.extra["kernel_cache"] = "disabled for fresh pass-off/pass-on codegen"
     from cases import get_case
 
     analysed = None

@@ -8,8 +8,8 @@ not, NPU events are used instead and the report says so.
   NOTALLOC_KEEP policy and beat the default NORMAL_FIRST_VICTIM.
 * **reuse**     small working set re-read many times.  ``on`` must be identical
   to ``off`` (the pass writes nothing for reuse).
-* **threshold** tiny one-pass vector add.  ``on`` must not bypass L2 (footprint
-  below L2/4), so ``on`` ≈ ``off``.
+* **threshold** tiny one-pass vector add.  ``on`` must not bypass L2 (the
+  isolated footprint is below capacity), so ``on`` ≈ ``off``.
 
 Usage (repository root, NPU available):
 
@@ -168,7 +168,7 @@ def main() -> int:
         g = by_group["threshold"]
         if "on" in g and "off" in g:
             print(f"  threshold: on={g['on']['gbps']} GB/s, off={g['off']['gbps']} GB/s")
-            print("  expect: on ~= off (footprint below L2/4, no bypass)")
+            print("  expect: on ~= off (isolated footprint below L2 capacity, no bypass)")
 
     print(f"\nreport: {report.resolve()}")
     return 0

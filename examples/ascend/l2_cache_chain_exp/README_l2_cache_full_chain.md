@@ -32,9 +32,13 @@ python examples/ascend/l2_cache_chain_exp/example_l2_cache_full_chain.py \
 python examples/ascend/l2_cache_chain_exp/example_l2_cache_multicore.py \
   --stage all --quick
 
-# 多核正式测量：每个 case 独立执行 5 次完整 do_bench，报告中位数和范围
+# 多核正式测量：每个 case 独立执行 5 次完整计时样本，报告中位数和范围
 python examples/ascend/l2_cache_chain_exp/example_l2_cache_multicore.py \
   --stage all --cores 1,4,8,16,32 --samples 5
+
+# 当前 CANN/msprof 无法解析目标 kernel 时，显式使用 NPU event 后备
+python examples/ascend/l2_cache_chain_exp/example_l2_cache_multicore.py \
+  --stage all --cores 1,4,8,16,32 --samples 5 --timing-backend event
 ```
 
 `example_l2_cache_full_chain.py` 的 `build_probe()` 用 `T.Kernel(1)` 做链路/正确性检查，但其 `--stage perf` 默认已经使用 32 个 block，因此不能再把整套全链路脚本称为“单核性能实验”。
@@ -173,23 +177,24 @@ python examples/ascend/l2_cache_chain_exp/example_l2_cache_multicore.py \
   --store-policies normal_fv,notalloc_ci,wts_fv --samples 5
 ```
 
-`--warmup 0` 或 `--repeat 0` 表示使用 `do_bench` 的自动次数；正式对比建议显式固定次数。`--quick` 只用于发现编译/运行问题，不应用来支持小幅性能差异结论。
+`--warmup` 和 `--repeat` 必须为正数。本实验不使用 `do_bench` 的自动次数，避免其通用 cache-flush 预热依赖的 NPU `ReduceSum`。`--timing-backend auto`（默认）先使用 msprof；若它没有解析到任何目标 kernel，则本次运行后续全部切换为 NPU event，避免同一张表混用两种后端。`--quick` 只用于发现编译/运行问题，不应用来支持小幅性能差异结论。
 
 ## 5. 计时、单位和结果文件
 
 ### 5.1 重复采样
 
-多核脚本的每个 case 执行 `--samples` 次**完整** `do_bench(backend="msprof")`，并显式关闭 early-stop：
+多核脚本的每个 case 执行 `--samples` 次**完整计时样本**。每个样本依次执行一次初始 launch、`--warmup` 次 warmup 和 `--repeat` 次 profiled launch；不使用 early-stop：
 
 - `ms`：这些完整样本的中位数，单位 ms。
 - `min_ms` / `max_ms`：样本范围；不是 kernel 内每次 launch 的最值。
 - `sample_count` / `samples_ms`：样本数及全部原始样本，`samples_ms` 在 CSV 中为 JSON 数组字符串。
+- `timing_backend`：实际使用的 `msprof` 或 `event`；同一次运行不会混用。
 - `read_gbps` / `write_gbps`：相应逻辑请求量 ÷ 中位延迟。
 - `gbps`：合计逻辑请求量 ÷ 中位延迟；只读时等于 `read_gbps`，store 时等于读、写之和。
 
 换算为 `GB/s = bytes / (ms × 10^6)`，采用十进制 GB。这里的字节数来自源码中的 DMA 请求，不是硬件计数器测得的实际 HBM/L2 流量；缓存命中会使二者不同，因此不应把该列直接命名为“HBM 带宽”或“L2 带宽”。
 
-当前 `do_bench` 的 msprof 路径在一次调用内对 `--repeat` 次 profiled launch 汇总，并用独立的 cache-flush kernel 刷缓存、过滤其时间。需要注意：
+`msprof` 后端直接调用 `bench_with_msprof`，在一次样本内对 `--repeat` 次 profiled launch 汇总，并使用独立的 TileLang cache-flush kernel 刷缓存、过滤其时间。`event` 后端在每次 flush 后用 NPU Event 包住目标 kernel，再对 `--repeat` 个事件区间取平均；flush 与 start event 在同一 stream 上有序，因此不计入目标区间。两个后端都避开 `do_bench` 通用预热中的 NPU `sum()`；部分 CANN 安装缺少动态 shape 的 `aclnnReduceSum` tiling。msprof 与 event 的绝对值和系统开销不同，不应跨运行直接比较。需要注意：
 
 - warmup 并没有逐次执行同样的 flush；`normal_pers` 等驻留策略也可能影响后续状态。
 - flush 不保证所有策略下都严格等价于冷缓存，尤其不能把 persistent 行当作已被普通访问必然驱逐。
@@ -206,15 +211,124 @@ python examples/ascend/l2_cache_chain_exp/example_l2_cache_multicore.py \
 | `results.csv` | 每个性能 case 的延迟样本、逻辑字节数、读/写/合计 GB/s |
 | `src/*_<grid>b.cce` | 最大所选 grid 上各 load/store policy 的生成源码 |
 
-`report.json` 中 `OK` 只表示该检查执行或其描述性记录成功，不表示 H1/H2/H3 已被证明。`stream >=90%` 观察按**相同 size + policy** 分组，只描述当前扫描范围内达到自身峰值 90% 的最小 grid，不再跨策略混算，也不等同于硬件已饱和。
+`report.json` 中 `OK` 只表示该检查执行或其描述性记录成功，不表示 H1/H2/H3 已被证明。`stream >=90%` 观察按**相同 size + policy** 分组；如果峰值恰好位于最大 grid，脚本现在明确输出“峰值位于扫描上限，尚未建立平台”，不再把它描述成已饱和。
 
-当前目录没有附带可复核的多核 `report.json` 和 `results.csv`，所以本文不填多核性能数字。归档实测时至少保存这两个文件、生成源码、命令、设备/toolchain 版本和 Git 修订，再填写结论。
+## 6. 多核实测（Ascend 950 PR，NPU Event）
 
-## 6. 全链路历史性能记录（未在本次修改中复测）
+本节记录 2026-12-08 在 `Ascend950PR_9579` 上的一组实测。环境：56 vector core、28 cube core、设备属性报告 L2 128 MiB；bf16、32 KiB tile、4 pass、256 MiB flush、warmup 20、repeat 30、samples 5，计时后端为 `event`。当前环境的 msprof 没有解析到目标 kernel，因此没有使用 msprof 数字。
+
+数据来自终端输出的中位数；`results.csv` 位于实验机 `/home/l00887844/l2_cache_multicore_out/`，未随本工作区提交，因此本节无法核对每个 case 的 min/max 和原始样本范围。
+
+### 6.1 scaling
+
+命令：
+
+```bash
+python example_l2_cache_multicore.py \
+  --stage scaling --cores 1,2,4,8,16,32,56 \
+  --stream-mb 512 --reuse-mb 8,32,64,96,128 \
+  --samples 5 --warmup 20 --repeat 30 --timing-backend event
+```
+
+| Grid | stream 512 MiB / normal_fv（µs / GB/s / eff） | reuse 128 MiB / normal_pers（µs / GB/s / eff） |
+|---:|---|---|
+| 1 | 9339.2 / 57 / 100.0% | 8892.6 / 60 / 100.0% |
+| 2 | 4718.9 / 114 / 99.0% | 8805.2 / 122 / 101.0% |
+| 4 | 2486.0 / 216 / 93.9% | 11161.2 / 192 / 79.7% |
+| 8 | 1272.8 / 422 / 91.7% | 10013.0 / 429 / 88.8% |
+| 16 | 669.6 / 802 / 87.2% | 9975.6 / 861 / 89.1% |
+| 32 | 440.9 / 1218 / 66.2% | 9925.6 / 1731 / 89.6% |
+| 56 | 345.0 / 1553 / 48.2% | 9950.6 / 3021 / 89.4% |
+
+解读：
+
+- stream 的总逻辑字节固定为 512 MiB。1→56 block 的延迟下降约 27.1 倍，但 32→56 只再下降约 1.28 倍，效率从 66.2% 降到 48.2%，说明高 grid 下已明显接近带宽限制。
+- 56 已是设备 vector core 上限，stream 峰值也位于扫描终点，因此只能确认“继续增加 grid 的收益显著变小”，不能仅凭本扫描断言已经形成严格平台。
+- reuse 的每个 block 都重复读取同一个 128 MiB 工作集，逻辑字节随 grid 增长。8 block 以后延迟基本稳定在约 10 ms，聚合逻辑带宽随 grid 近似线性增长，效率约 89%；4-block 点为 11.16 ms，是该趋势中的离群点。
+- reuse 的 2-block 效率 101% 属于测量波动范围，不应解读为超线性；4-block 的 79.7% 是明显离群点，需要结合 `results.csv` 的样本范围确认。
+
+### 6.2 reuse policy 矩阵（56 blocks）
+
+格式为中位延迟 µs / 逻辑 GB/s：
+
+| 工作集 | normal_fv | normal_lv | normal_pers | notalloc_keep | notalloc_clean |
+|---|---|---|---|---|---|
+| 8 MiB | 471.2 / 3988 | 471.2 / 3987 | 584.3 / 3216 | 1182.9 / 1589 | 1178.7 / 1594 |
+| 32 MiB | 1873.4 / 4012 | 1873.1 / 4013 | 2468.3 / 3045 | 4726.8 / 1590 | 4719.4 / 1593 |
+| 64 MiB | 3861.9 / 3893 | 4760.3 / 3158 | 4906.0 / 3064 | 9480.1 / 1586 | 9473.7 / 1587 |
+| 96 MiB | 7603.4 / 2966 | 7332.5 / 3075 | 7365.3 / 3061 | 14218.3 / 1586 | 14210.1 / 1587 |
+| 128 MiB | 10321.0 / 2913 | 10202.4 / 2947 | 9967.5 / 3016 | 18896.7 / 1591 | 18880.1 / 1592 |
+
+解读：
+
+- 56 block 下，最快的 normal 策略相对最快 notalloc 策略的时间比在 8/32/64/96/128 MiB 分别为 2.50×、2.52×、2.45×、1.94×、1.89×。共享、重复读取下，分配 L2 的策略具有明显优势。
+- 8–32 MiB 时 `normal_fv`/`normal_lv` 的逻辑带宽约 4.0 TB/s；96–128 MiB 时下降到约 3.0 TB/s。64 MiB 已出现策略分化：`normal_fv` 为 3893 GB/s，`normal_lv`/`normal_pers` 约为 3.1 TB/s。
+- `normal_pers` 在 8–64 MiB 并不优于 `normal_fv`/`normal_lv`，到 96–128 MiB 才与另外两种 normal 策略接近。当前探针每个 profiled launch 前都会 flush，不能据此判断跨 kernel 的 persistent 保留收益。
+- `notalloc_keep` 与 `notalloc_clean` 在所有只读工作集上几乎相同，56 block 逻辑带宽稳定在约 1.59 TB/s。该只读探针无法区分二者对已有 cache line 的处理差异。
+- 128 MiB 等于设备属性报告的 L2 容量，但仍观察到约 1.9× 收益并不矛盾：每个 block 会重复读取 4 遍，首遍 miss 后的后续访问仍可能命中；逻辑带宽也不能直接换算成硬件 L2 带宽。
+
+### 6.3 stream policy 矩阵（512 MiB）
+
+| Grid | normal_fv | normal_lv | normal_pers | notalloc_keep | notalloc_clean |
+|---:|---|---|---|---|---|
+| 1 | 9339.6 / 57 | 9374.4 / 57 | 9315.6 / 58 | 8525.0 / 63 | 8506.2 / 63 |
+| 4 | 2483.2 / 216 | 2472.7 / 217 | 2465.6 / 218 | 2294.8 / 234 | 2294.6 / 234 |
+| 16 | 670.7 / 800 | 670.2 / 801 | 663.8 / 809 | 624.4 / 860 | 625.2 / 859 |
+| 32 | 449.9 / 1193 | 447.5 / 1200 | 444.8 / 1207 | 437.7 / 1227 | 436.8 / 1229 |
+| 56 | 344.6 / 1555 | 344.5 / 1555 | 343.9 / 1558 | 339.9 / 1576 | 340.2 / 1575 |
+
+解读：
+
+- 每个 block 只读取自己的不重叠切片一次，没有源码层面的复用；`notalloc_*` 在所有 grid 上都不慢于 normal 策略。
+- notalloc 相对 `normal_fv` 的优势在 1/4/16/32/56 block 时约为 10.5%/8.3%/7.5%/2.8%/1.3%。随着总带宽接近上限，分配/管理开销的相对占比下降。
+- 56 block 时五种策略只相差约 1.3%，小于低 grid 时的差异；是否显著仍需查看 `results.csv` 中五个独立样本的范围。
+
+### 6.4 store policy（56 blocks，32 MiB）
+
+命令：
+
+```bash
+python example_l2_cache_multicore.py \
+  --stage store --cores 56 --store-mb 32 \
+  --store-load-policy normal_pers \
+  --store-policies normal_fv,notalloc_ci,wts_fv \
+  --samples 5 --warmup 20 --repeat 30 --timing-backend event
+```
+
+该探针固定 load 策略为 `normal_pers`。每个 block 在每遍中读取共享的 32 MiB 输入，再把 UB 写入自己的 OUT 切片，共 4 遍。
+
+| 配置 | 中位延迟 | 读逻辑 GB/s | 写逻辑 GB/s | 合计逻辑 GB/s | 相对 read-only 时间 |
+|---|---:|---:|---:|---:|---:|
+| read-only baseline | 2467.0 µs | 3047 | 0 | 3047 | 1.00× |
+| `normal_fv` store | 8668.4 µs | 867 | 867 | 1734 | 3.51× |
+| `notalloc_ci` store | 5406.8 µs | 1390 | 1390 | 2780 | 2.19× |
+| `wts_fv` store | 7137.9 µs | 1053 | 1053 | 2106 | 2.89× |
+
+解读：
+
+- read-only 基线与 §6.2 中同配置的 `normal_pers` 结果 2468.3 µs 只差约 0.05%，说明两次独立 Event 测量高度一致。
+- `notalloc_ci` 是最快的 store 策略。`normal_fv` 的合并耗时是它的 **1.60×**，`wts_fv` 是 **1.32×**；即 notalloc 相对 `normal_fv` 的合并时间加速约 1.60×。
+- 相对 read-only 基线，三种策略的合并时间增量分别为：`notalloc_ci` +2939.8 µs、`wts_fv` +4670.9 µs、`normal_fv` +6201.4 µs。
+- 结果方向与 H3 一致：在并发共享读取期间，不分配 L2 的 store 策略对整体更有利；分配策略可能让大量 OUT 写入行进入 L2，并影响共享输入的重复命中。但当前只有端到端时间，**没有硬件计数器，不能把该差值直接归因为 eviction**。
+- 读、写两列数值相同是因为探针的逻辑读请求和逻辑写请求字节数相等，不代表分别测得了真实读/写硬件带宽。
+- 每遍逻辑读、逻辑写各为 `56 × 4 × 32 MiB = 7168 MiB`；OUT 的唯一地址容量只有 `56 × 32 MiB = 1792 MiB`，四遍会重复写相同切片。因此表中的 write GB/s 是重复逻辑写请求带宽。
+- `time/base` 是“读+写合并 kernel”与“只读 kernel”的时间比，不是独立 store 延迟，也不是 store 加速比。
+- 之前的 56-block correct 阶段已确认这三种 store 策略均逐位复制输入，性能差异不是由错误数据导致。
+
+### 6.5 当前结论与未验证项
+
+1. H1 得到逻辑计时支持：共享且重复读取时，normal 策略在 8–128 MiB 均快于 notalloc，收益在 64 MiB 后开始下降。
+2. H2 得到方向性支持：一次性不重叠 stream 中 notalloc 更快，但高 grid 下差距只有约 1.3%。
+3. H3 得到方向性支持：32 MiB 共享读加并发写时，`notalloc_ci` 的合并时间最短，`normal_fv` 最慢；具体缓存驱逐机制仍需计数器验证。
+4. 不能从本数据精确给出有效 L2 容量。应在 64–128 MiB 间使用 72/80/88/96/104/112/120 MiB 等更密工作集，并结合硬件计数器。
+5. Event 与 msprof 的绝对延迟不可直接混用。恢复 msprof 后应使用同一命令重跑整张表，而不是只替换个别 case。
+6. 归档时应把实验机的 `report.json`、`results.csv` 和 `src/` 一并提交；当前 README 只记录了中位数，没有原始样本范围。
+
+## 7. 全链路历史性能记录（未在本次修改中复测）
 
 下面保留旧 README 的原始数据，便于与后续结果对照；它们**不是当前环境的新测量，也没有随附原始 report.json 供本次核验**。格式为 `µs / 逻辑 GB/s`。原条件：32 block、4 pass、bf16、32 KiB tile、msprof、warmup 5、repeat 10、flush 256 MiB。
 
-### 6.1 reuse：所有 block 重读同一工作集
+### 7.1 reuse：所有 block 重读同一工作集
 
 | 工作集 | normal_fv | normal_lv | normal_pers | notalloc_keep | notalloc_clean |
 |---|---|---|---|---|---|
@@ -226,14 +340,14 @@ python examples/ascend/l2_cache_chain_exp/example_l2_cache_multicore.py \
 | 128 MiB | 10148.6 / 1693 | 10080.0 / 1704 | 9709.1 / 1769 | 12656.3 / 1357 | 12674.0 / 1356 |
 | 192 MiB | 15281.3 / 1686 | 15329.0 / 1681 | 15259.5 / 1689 | 19236.1 / 1340 | 19666.6 / 1310 |
 
-### 6.2 stream：每个 block 读取不重叠切片
+### 7.2 stream：每个 block 读取不重叠切片
 
 | 工作集 | normal_fv | normal_lv | normal_pers | notalloc_keep | notalloc_clean |
 |---|---|---|---|---|---|
 | 256 MiB | 223.8 / 1199 | 224.1 / 1198 | 226.7 / 1184 | 219.9 / 1221 | 219.9 / 1221 |
 | 512 MiB | 446.8 / 1202 | 442.3 / 1214 | 440.1 / 1220 | 433.7 / 1238 | 433.3 / 1239 |
 
-### 6.3 可以怎样解读
+### 7.3 可以怎样解读
 
 - 这组历史数字中，64 MiB 到 128 MiB 的 normal 策略耗时增幅明显变大，说明性能行为发生了变化；但**不能仅凭这些点精确判定物理或有效 L2 容量**。需要在 64–128 MiB 间加密采样、重复独立测量，并结合设备属性或计数器。
 - `normal_*` 与 `notalloc_*` 的差分与“hint 影响内存路径”一致，但不能写成“差异只能来自 L2”或把逻辑 GB/s 直接当作 L2/DRAM 实测带宽。
@@ -251,9 +365,9 @@ python examples/ascend/l2_cache_chain_exp/example_l2_cache_full_chain.py \
   --bench-policies normal_fv,normal_lv,normal_pers,notalloc_keep,notalloc_clean
 ```
 
-全链路性能脚本目前每次配置调用一次 `do_bench`，没有多核脚本新增的独立 `--samples` 统计。比较小差距时，应外部重复执行并保留每轮 `report.json`，或给该脚本增加同样的采样层。
+全链路性能脚本同样直接调用 msprof，并保留初始 launch、warmup 和 TileLang cache flush，但目前每次配置只有一个样本，没有多核脚本的独立 `--samples` 统计。比较小差距时，应外部重复执行并保留每轮 `report.json`，或给该脚本增加同样的采样层。
 
-## 7. 结果检查示例
+## 8. 结果检查示例
 
 ```bash
 # 查看全链路状态分布与失败行
@@ -281,7 +395,7 @@ for row in rows:
 PY
 ```
 
-## 8. 实验边界
+## 9. 实验边界
 
 - 先保证正确性，再比较性能；只读性能探针的 launch 成功不能替代数值校验。
 - 每个 case 使用相同输入大小、tile、pass、warmup/repeat 和 flush 条件，避免同时改变多个变量。
@@ -289,4 +403,3 @@ PY
 - 记录失败、跳过和无效样本；不能只保留最快的策略或最快的单次结果。
 - 工作集超过缓存后仍可能因部分命中、并发和调度而出现差异，不应预设曲线必然收敛。
 - store 的时间差同时包含读、写和缓存交互；如需独立 store 成本或驱逐证明，必须增加单独探针和硬件侧证据。
-

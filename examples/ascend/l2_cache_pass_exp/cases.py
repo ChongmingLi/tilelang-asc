@@ -20,9 +20,9 @@ The expectations come from reading the pass (``Classify`` in
 l2_cache_access_analysis.cc and ``DecideL2CachePolicy`` in
 l2_cache_policy.cc); they have not been confirmed on an Ascend machine.
 
-Most cases lower the L2 capacity to 4 KiB (bypass from 1 KiB) so that a
-verdict is visible without multi-megabyte inputs. The threshold itself is
-covered by the sweeps at the end of this file, which use the real profile.
+Most cases lower the L2 capacity to 4 KiB so that whole-kernel cache pressure
+is visible without multi-megabyte inputs. The threshold itself is covered by
+the sweeps at the end of this file, which use the real profile.
 """
 
 from dataclasses import dataclass, field
@@ -144,6 +144,34 @@ def vecadd_stream(n: int, blocks: int = 64, tile: int = 8192, ctrl_load=None, ct
                     for i in T.Parallel(tile):
                         c[i] = a[i] + b[i]
                 T.copy(c, C[begin : begin + tile], l2_cache_ctrl=ctrl_store)
+
+    return main
+
+
+def mixed_reuse_stream(reuse_mib: int = 112, stream_mib: int = 16, blocks: int = 64, tile: int = 2048, ctrl_reuse=None, ctrl_stream=None):
+    """Read A, stream B, then read A again to expose B's cache pollution."""
+    elems_per_mib = (1 << 20) // 4
+    reuse_elems, stream_elems = reuse_mib * elems_per_mib, stream_mib * elems_per_mib
+    step_elems = blocks * tile
+    if reuse_elems % step_elems or stream_elems % step_elems:
+        raise ValueError("working-set sizes must be multiples of one launch step")
+    reuse_iters, stream_iters = reuse_elems // step_elems, stream_elems // step_elems
+    T = _lang()
+
+    @T.prim_func
+    def main(A: T.Tensor((reuse_elems,), FP32), B: T.Tensor((stream_elems,), FP32)):
+        with T.Kernel(blocks) as bx:
+            a_ub = T.alloc_shared((tile,), FP32)
+            b_ub = T.alloc_shared((tile,), FP32)
+            for step in T.serial(reuse_iters):
+                begin = (step * blocks + bx) * tile
+                T.copy(A[begin : begin + tile], a_ub, l2_cache_ctrl=ctrl_reuse)
+            for step in T.serial(stream_iters):
+                begin = (step * blocks + bx) * tile
+                T.copy(B[begin : begin + tile], b_ub, l2_cache_ctrl=ctrl_stream)
+            for step in T.serial(reuse_iters):
+                begin = (step * blocks + bx) * tile
+                T.copy(A[begin : begin + tile], a_ub, l2_cache_ctrl=ctrl_reuse)
 
     return main
 
@@ -358,7 +386,7 @@ def _gemm_reference(inputs: dict) -> dict:
 # Case table
 # ---------------------------------------------------------------------------
 
-STREAM_NOTE = "one-pass load bypasses L2 once the footprint reaches L2/4"
+STREAM_NOTE = "one-pass loads bypass L2 when kernel cache pressure reaches capacity"
 
 CASES: dict[str, Case] = {
     "stream_load": Case(
@@ -544,7 +572,7 @@ def get_case(name: str) -> Case:
 
 
 # ---------------------------------------------------------------------------
-# Threshold sweeps (real 128 MiB profile, bypass from 32 MiB)
+# Threshold sweeps (real 128 MiB profile, isolated streams bypass at capacity)
 # ---------------------------------------------------------------------------
 
 SWEEP_BLOCK = 64
@@ -559,9 +587,9 @@ def sweep_iters(total_bytes: int) -> int:
     return tiles // SWEEP_BLOCK
 
 
-# Footprints around the default 32 MiB threshold.
-FOOTPRINT_SWEEP_MIB = (1, 16, 31, 32, 33, 64, 128)
-# L2 capacities for a fixed 64 MiB stream; bypass while 64 MiB >= L2/4.
+# Footprints around the default 128 MiB capacity.
+FOOTPRINT_SWEEP_MIB = (1, 32, 64, 127, 128, 129, 256)
+# L2 capacities for a fixed 64 MiB stream; bypass while 64 MiB >= L2 capacity.
 CAPACITY_SWEEP_MIB = (4 / 1024, 1, 16, 64, 128, 256, 512)
 
 
@@ -570,5 +598,5 @@ def sweep_stream(total_bytes: int):
 
 
 def bypass_expected(total_bytes: int, l2_bytes: int = DEFAULT_L2_BYTES) -> bool:
-    """The policy rule, independent of the analysis: bypass from L2/4."""
-    return total_bytes >= l2_bytes // 4
+    """The isolated-stream policy rule, independent of the IR analysis."""
+    return total_bytes >= l2_bytes
