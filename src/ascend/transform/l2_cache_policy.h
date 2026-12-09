@@ -54,9 +54,21 @@ struct L2PolicyInput {
   L2Route route = L2Route::kNone;
   bool is_load = false;
   L2AccessClass cls = L2AccessClass::kUnknown;
-  // Lower bound on the bytes every block transfers for this site in one
-  // launch, or -1 when no positive lower bound is known.
+  // Lower bound on the bytes this site transfers in the whole launch, or -1
+  // when no positive lower bound is known.
   int64_t total_bytes = -1;
+  // Lower bound on unique bytes of all proven streaming loads in the launch.
+  // -1 selects the single-site value for standalone policy queries.
+  int64_t kernel_streaming_bytes = -1;
+  // Conservative lower bound on the concurrently reused working set. Unknown
+  // reuse contributes zero rather than making the policy more aggressive.
+  int64_t reused_working_set_bytes = 0;
+  // True only when analysis proves an actual read-read overlap, rather than
+  // failing to prove disjointness.
+  bool reuse_proven = false;
+  // Lower bound on the reused bytes plus streaming bytes ordered between two
+  // overlapping reads. -1 when no such interval is proven.
+  int64_t reuse_pressure_bytes = -1;
 };
 
 /*! \brief Policy verdict for one site. */
@@ -90,12 +102,13 @@ struct L2HwProfile {
   std::optional<int> PathDefault(L2Route route) const;
 
   /*!
-   * \brief Smallest streaming footprint that should bypass L2.
+   * \brief Streaming footprint that cannot be wholly resident in L2.
    *
-   * A smaller one may still be L2-resident from an earlier kernel's store,
-   * when bypassing L2 would be slower.
+   * The policy also accounts for a proven reused working set. It deliberately
+   * does not bypass a small isolated stream at an arbitrary capacity fraction:
+   * NOTALLOC_KEEP discards warm-input reuse that the IR cannot disprove.
    */
-  int64_t MinBypassBytes() const { return l2_capacity_bytes / 4; }
+  int64_t MinBypassBytes() const { return l2_capacity_bytes; }
 };
 
 /*! \brief Name of \p cls, used in reports. */
