@@ -220,14 +220,14 @@ class Case:
 
 
 N_BIG = BLOCKS * TILE * 2  # 2 iterations, 4 MiB of fp32 per tensor
-N_SMALL = BLOCKS * 1024  # 256 KiB, below the 32 MiB bypass threshold
+N_SMALL = BLOCKS * 1024  # 256 KiB, below the 128 MiB capacity threshold
 
 CASES: dict[str, Case] = {
     "stream_vecadd": Case(
         name="stream_vecadd",
         build=lambda: _copy_stream(N_BIG),
         auto=[4, 4, None],
-        config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass from 256 KiB
+        config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass at the 1 MiB capacity
         builtin={"tl.ascend_copy_gm_to_ubuf": [4, 4], "tl.ascend_copy_ubuf_to_gm": [4]},
         device=True,
         note="A/B are one-pass streams -> NOTALLOC_KEEP(4); C store keeps its default 4",
@@ -237,7 +237,7 @@ CASES: dict[str, Case] = {
         build=lambda: _copy_stream(N_SMALL, tile=1024),
         auto=[None, None, None],
         builtin={"tl.ascend_copy_gm_to_ubuf": [0, 0], "tl.ascend_copy_ubuf_to_gm": [4]},
-        note="256 KiB footprint is below L2/4 -> no annotation",
+        note="256 KiB isolated footprint is below L2 capacity -> no annotation",
     ),
     "reuse_loop": Case(
         name="reuse_loop",
@@ -273,7 +273,7 @@ CASES: dict[str, Case] = {
         build=lambda: _local_var(N_BIG),
         auto=[4, None],
         builtin={"tl.ascend_copy_gm_to_ubuf": [4], "tl.ascend_copy_ubuf_to_gm": [4]},
-        config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass from 256 KiB
+        config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass at the 1 MiB capacity
         device=True,
         note="Scalar-cell tile origin is inlined -> still proven streaming",
     ),
@@ -281,7 +281,7 @@ CASES: dict[str, Case] = {
         name="explicit_user",
         build=lambda: _copy_stream(N_BIG, ctrl_a=1),
         auto=[1, 4, None],
-        config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass from 256 KiB
+        config={"tl.l2_cache_size_bytes": 1 << 20},  # 4 MiB footprint: bypass at the 1 MiB capacity
         user=[1],
         builtin={"tl.ascend_copy_gm_to_ubuf": [1, 4], "tl.ascend_copy_ubuf_to_gm": [4]},
         device=True,

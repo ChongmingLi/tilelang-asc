@@ -53,9 +53,11 @@ def main() -> int:
             from tilelang.ascend import transform
 
             rec.check("transform.AutoL2Cache is registered", callable(getattr(transform, "AutoL2Cache", None)))
-            bypass = transform.L2DecideCachePolicyMode(ROUTE_GM_TO_UB, True, CLS_STREAMING, 64 << 20, C.DEFAULT_L2_BYTES, False)
+            bypass = transform.L2DecideCachePolicyMode(ROUTE_GM_TO_UB, True, CLS_STREAMING, 128 << 20, C.DEFAULT_L2_BYTES, False)
+            small = transform.L2DecideCachePolicyMode(ROUTE_GM_TO_UB, True, CLS_STREAMING, 64 << 20, C.DEFAULT_L2_BYTES, False)
             unknown = transform.L2DecideCachePolicyMode(ROUTE_GM_TO_UB, True, CLS_UNKNOWN, 64 << 20, C.DEFAULT_L2_BYTES, False)
-            rec.check("policy: a 64 MiB streaming load bypasses a 128 MiB L2", bypass == 4, 4, bypass)
+            rec.check("policy: a 128 MiB streaming load bypasses a 128 MiB L2", bypass == 4, 4, bypass)
+            rec.check("policy: an isolated 64 MiB stream keeps the default", small == -1, -1, small)
             rec.check("policy: an unproven load records no mode", unknown == -1, -1, unknown)
         except Exception as err:  # noqa: BLE001
             rec.error("pass registration", C.describe_exception(err))

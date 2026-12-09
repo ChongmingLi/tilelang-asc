@@ -35,16 +35,19 @@ Examples (run from the repository root)
 
 Measurement
 -------------
-Each reported latency is the median of ``--samples`` complete ``do_bench``
-calls; min/max and every sample are retained in ``results.csv``.  msprof's
-flush kernel is excluded from its result.  Warmup calls are not individually
-flushed, and persistent lines may survive a flush, so "cold cache" is not a
-general guarantee.  Bandwidth is calculated from logical DMA requests, not
-from measured HBM/L2 traffic.
+Each reported latency is the median of ``--samples`` complete timing samples;
+min/max, every sample, and the resolved backend are retained in
+``results.csv``.  Each sample performs an initial launch, ``--warmup`` warmup
+launches, then ``--repeat`` profiled launches.  ``--timing-backend auto`` uses
+msprof and switches the whole run to NPU events if msprof captures no target
+kernel.  Both backends use the TileLang flush kernel before profiled launches.
+Warmup calls are not individually flushed, and persistent lines may survive a
+flush, so "cold cache" is not a general guarantee.  Bandwidth is calculated
+from logical DMA requests, not from measured HBM/L2 traffic.
 """
 
-from __future__ import annotations
-
+# Keep annotations eager: nested PrimFunc shapes reference factory-local values, which
+# eager ``get_type_hints`` cannot resolve from postponed annotation strings.
 import argparse
 import csv
 import json
@@ -82,7 +85,7 @@ STATIC_CALLS = {
 # ---------------------------------------------------------------------------
 
 
-def _tile_shape(nbytes: int, tile_bytes: int) -> tuple[int, int, int]:
+def _tile_shape(nbytes: int, tile_bytes: int = TILE_BYTES) -> tuple[int, int, int]:
     """Return (elements, tile elements, tiles) for an exact working set."""
     if nbytes <= 0 or nbytes % ELEM_BYTES:
         raise ValueError(f"working set must be a positive multiple of {ELEM_BYTES} B, got {nbytes} B")
@@ -112,11 +115,12 @@ def reuse_probe(blocks: int, ctrl: int, ws_bytes: int, passes: int, tile_bytes: 
     return main
 
 
-def stream_probe(blocks: int, ctrl: int, total_bytes: int, tile_bytes: int = TILE_BYTES):
-    """Each block reads a disjoint slice once; return the function and bytes used.
+def _stream_shape(blocks: int, total_bytes: int, tile_bytes: int = TILE_BYTES) -> tuple[int, int, int]:
+    """Return (elements per block, iterations, bytes actually read).
 
-    The final partial per-block tile, if any, is deliberately excluded.  The
-    returned byte count, rather than ``total_bytes``, is the measurement unit.
+    The final partial per-block tile, if any, is deliberately excluded.  Keep
+    this geometry helper free of ``T.prim_func`` so CLI validation does not
+    eagerly build kernels before the selected stages run.
     """
     if blocks <= 0:
         raise ValueError(f"blocks must be positive, got {blocks}")
@@ -124,8 +128,13 @@ def stream_probe(blocks: int, ctrl: int, total_bytes: int, tile_bytes: int = TIL
     per_block = elems // blocks // tile * tile
     if per_block == 0:
         raise ValueError(f"{blocks} blocks cannot each own one {tile_bytes} B tile of {total_bytes} B")
-    iters = per_block // tile
-    used = per_block * blocks * ELEM_BYTES
+    return per_block, per_block // tile, per_block * blocks * ELEM_BYTES
+
+
+def stream_probe(blocks: int, ctrl: int, total_bytes: int, tile_bytes: int = TILE_BYTES):
+    """Each block reads a disjoint slice once; return the function and bytes used."""
+    elems, tile, _ = _tile_shape(total_bytes, tile_bytes)
+    per_block, iters, used = _stream_shape(blocks, total_bytes, tile_bytes)
 
     @T.prim_func
     def main(X: T.Tensor((elems,), DTYPE)):
@@ -226,6 +235,7 @@ class Timing:
     min_ms: float
     max_ms: float
     samples_ms: tuple[float, ...]
+    backend: str
 
 
 class Report:
@@ -262,6 +272,7 @@ class Report:
                 "max_ms": timing.max_ms,
                 "sample_count": len(timing.samples_ms),
                 "samples_ms": json.dumps(timing.samples_ms),
+                "timing_backend": timing.backend,
                 "read_bytes": read_bytes,
                 "write_bytes": write_bytes,
                 "read_gbps": read_gbps,
@@ -270,7 +281,10 @@ class Report:
                 "note": note,
             }
         )
-        actual = f"{ms * 1000:.1f}us total={total_gbps:.0f}GB/s range={timing.min_ms * 1000:.1f}..{timing.max_ms * 1000:.1f}us"
+        actual = (
+            f"{ms * 1000:.1f}us total={total_gbps:.0f}GB/s "
+            f"range={timing.min_ms * 1000:.1f}..{timing.max_ms * 1000:.1f}us backend={timing.backend}"
+        )
         self.add(pattern, f"{size_mb:g}MiB/{cores}c/{policy}", "measured", actual, "OK", note)
 
     def failures(self) -> list[dict]:
@@ -297,7 +311,10 @@ class Report:
 
 def stage_env(report: Report) -> None:
     print("\n== env ==")
-    print(f"  tilelang: {tilelang.__version__} ({Path(tilelang.__file__).parent})")
+    package_dir = Path(tilelang.__file__).parent
+    print(f"  tilelang: {tilelang.__version__} ({package_dir})")
+    if "site-packages" in package_dir.parts:
+        print("  WARNING: tilelang is imported from site-packages; run the repository copy with PYTHONPATH=<repo> for source changes")
     msprof = shutil.which("msprof")
     print(f"  msprof  : {msprof or '<not found>'}")
     report.add("env", "msprof", "available" if msprof else "optional for static stages", msprof or "not found", "OK" if msprof else "SKIP")
@@ -378,7 +395,14 @@ def stage_correct(report: Report, args: argparse.Namespace, cores: list[int]) ->
 
     blocks = cores[-1]
     ws = min(args.reuse_mb[0] << 20, 1 << 20)
-    x = torch.randn(ws // ELEM_BYTES, device="npu").to(torch.bfloat16)
+    try:
+        # Generate on CPU: some CANN installations lack the dynamic-shape
+        # StatelessNormal kernel required by ``torch.randn(device="npu")``.
+        x = _random_bf16_tensor(ws // ELEM_BYTES, seed=0).to("npu")
+    except Exception as err:  # noqa: BLE001 - report setup failures as correctness failures
+        report.add("correct", "input/x", "CPU random -> NPU", f"{type(err).__name__}: {str(err).splitlines()[0]}", "FAIL")
+        print(f"  input FAIL {type(err).__name__}: {str(err).splitlines()[0]}")
+        return
 
     # This is the numerical check: every block's output must reproduce X.
     for name in args.store_policies:
@@ -388,7 +412,8 @@ def stage_correct(report: Report, args: argparse.Namespace, cores: list[int]) ->
             out = torch.empty(blocks * ws // ELEM_BYTES, device="npu", dtype=torch.bfloat16)
             kernel(x, out)
             torch.npu.synchronize()
-            ok = torch.equal(out.view(blocks, -1), x.unsqueeze(0).expand(blocks, -1))
+            # Compare on CPU to avoid depending on an NPU comparison kernel.
+            ok = torch.equal(out.cpu().view(blocks, -1), x.cpu().unsqueeze(0).expand(blocks, -1))
             if not ok:
                 raise AssertionError("store output differs from the replicated input")
         except Exception as err:  # noqa: BLE001 - retain all case results
@@ -400,7 +425,12 @@ def stage_correct(report: Report, args: argparse.Namespace, cores: list[int]) ->
 
     # The performance read probes have no output tensor.  Only claim launch and
     # completion here; the store probe above covers GM->UB->GM data correctness.
-    stream_x = torch.randn(blocks * ws // ELEM_BYTES, device="npu").to(torch.bfloat16)
+    try:
+        stream_x = _random_bf16_tensor(blocks * ws // ELEM_BYTES, seed=1).to("npu")
+    except Exception as err:  # noqa: BLE001 - report setup failures as correctness failures
+        report.add("correct", "input/stream", "CPU random -> NPU", f"{type(err).__name__}: {str(err).splitlines()[0]}", "FAIL")
+        print(f"  stream input FAIL {type(err).__name__}: {str(err).splitlines()[0]}")
+        return
     for label, probe, tensors in (
         ("reuse", reuse_probe(blocks, 0, ws, args.passes), (x,)),
         ("stream", stream_probe(blocks, 0, blocks * ws)[0], (stream_x,)),
@@ -418,6 +448,14 @@ def stage_correct(report: Report, args: argparse.Namespace, cores: list[int]) ->
             print(f"  {label:<6} {blocks}b launch OK (no numerical output)")
 
 
+def _random_bf16_tensor(numel: int, seed: int):
+    """Deterministic CPU random bf16 data; callers copy it to the NPU."""
+    import torch
+
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    return torch.randn(numel, generator=generator, device="cpu").to(torch.bfloat16)
+
+
 def _tensor(nbytes: int):
     import torch
 
@@ -425,24 +463,80 @@ def _tensor(nbytes: int):
     return torch.empty(nbytes // ELEM_BYTES, device="npu", dtype=torch.bfloat16)
 
 
-def _measure(kernel, tensors, args: argparse.Namespace) -> Timing:
-    from tilelang.profiler import do_bench
+def _msprof_sample(run, args: argparse.Namespace) -> float:
+    """Average target-kernel latency from one msprof capture."""
+    import torch
+    from tilelang.profiler.msprof import bench_with_msprof
 
+    cache = torch.empty(args.flush_mb * 1024 * 1024 // 4, dtype=torch.int32, device="npu")
+    value = float(bench_with_msprof(run, cache, args.repeat))
+    del cache
+    return value
+
+
+def _event_sample(run, args: argparse.Namespace) -> float:
+    """Average target-kernel latency measured by NPU events around each launch."""
+    import torch
+    from tilelang.profiler.msprof import get_msprof_cache_flush_kernel
+
+    cache = torch.empty(args.flush_mb * 1024 * 1024 // 4, dtype=torch.int32, device="npu")
+    flush_kernel = get_msprof_cache_flush_kernel(int(cache.numel()))
+    flush_kernel(cache)
+    torch.npu.synchronize()
+
+    starts = [torch.npu.Event(enable_timing=True) for _ in range(args.repeat)]
+    ends = [torch.npu.Event(enable_timing=True) for _ in range(args.repeat)]
+    for start, end in zip(starts, ends):
+        # Same-stream ordering makes the start event execute after the flush.
+        flush_kernel(cache)
+        start.record()
+        run()
+        end.record()
+    torch.npu.synchronize()
+    del cache
+    return statistics.mean(start.elapsed_time(end) for start, end in zip(starts, ends))
+
+
+def _measure(kernel, tensors, args: argparse.Namespace) -> Timing:
+    import torch
+
+    def run():
+        return kernel(*tensors)
+
+    backend = args.timing_backend
+    used_backend = "msprof" if backend == "auto" else backend
     samples = []
     for _ in range(args.samples):
-        value = do_bench(
-            lambda: kernel(*tensors),
-            backend="msprof",
-            _n_warmup=args.warmup,
-            _n_repeat=args.repeat,
-            cache_size=args.flush_mb,
-            early_stop_baseline=None,
-        )
+        run()
+        torch.npu.synchronize()
+        for _ in range(args.warmup):
+            run()
+        torch.npu.synchronize()
+
+        if backend == "auto":
+            if getattr(args, "_msprof_disabled", False):
+                backend = used_backend = "event"
+            else:
+                try:
+                    value = _msprof_sample(run, args)
+                except RuntimeError as err:
+                    if "No profiled kernels remain after excluding the msprof flush kernel" not in str(err):
+                        raise
+                    print("  WARNING: msprof captured no target-kernel records; using NPU events for all remaining cases")
+                    args._msprof_disabled = True
+                    backend = used_backend = "event"
+        if backend == "msprof":
+            value = _msprof_sample(run, args)
+        elif backend == "event":
+            value = _event_sample(run, args)
+        else:
+            raise RuntimeError(f"unsupported timing backend {backend!r}")
+
         value = float(value)
         if not math.isfinite(value) or value <= 0:
-            raise RuntimeError(f"msprof returned an invalid latency: {value!r} ms")
+            raise RuntimeError(f"{used_backend} returned an invalid latency: {value!r} ms")
         samples.append(value)
-    return Timing(statistics.median(samples), min(samples), max(samples), tuple(samples))
+    return Timing(statistics.median(samples), min(samples), max(samples), tuple(samples), used_backend)
 
 
 def stage_scaling(report: Report, args: argparse.Namespace, cores: list[int]) -> None:
@@ -550,8 +644,8 @@ def stage_store(report: Report, args: argparse.Namespace, cores: list[int]) -> N
 
 
 def stage_conclusions(report: Report) -> None:
-    """Descriptive comparisons over matrix rows; never turn a hypothesis into OK/FAIL."""
-    print("\n== observations (matrix rows only) ==")
+    """Descriptive matrix/store comparisons; never turn a hypothesis into OK/FAIL."""
+    print("\n== observations (matrix/store rows) ==")
     reuse = [row for row in report.metrics if row["pattern"] == "reuse"]
     by_size: dict[float, list[dict]] = {}
     for row in reuse:
@@ -577,12 +671,50 @@ def stage_conclusions(report: Report) -> None:
     for row in stream:
         groups.setdefault((row["size_mb"], row["policy"]), []).append(row)
     for (size, policy), rows in sorted(groups.items()):
-        if len({row["cores"] for row in rows}) < 2:
+        core_counts = {row["cores"] for row in rows}
+        if len(core_counts) < 2:
             continue
-        peak = max(row["gbps"] for row in rows)
+        peak_row = max(rows, key=lambda row: row["gbps"])
+        peak = peak_row["gbps"]
+        sweep_limit = max(core_counts)
+        if peak_row["cores"] == sweep_limit:
+            print(
+                f"  stream {size:g}MiB/{policy}: observed peak {peak:.0f}GB/s is at the sweep limit "
+                f"({sweep_limit} blocks); no plateau established"
+            )
+            report.add(
+                "summary",
+                f"stream/{size:g}MiB/{policy}",
+                "observed peak location",
+                f"{sweep_limit} blocks/{peak:.0f}GB/s",
+                "OK",
+                "peak is at the sweep limit; saturation is not established",
+            )
+            continue
         reached = min(row["cores"] for row in rows if row["gbps"] >= 0.9 * peak)
-        print(f"  stream {size:g}MiB/{policy}: observed peak {peak:.0f}GB/s; >=90% at {reached} blocks within this sweep")
+        print(f"  stream {size:g}MiB/{policy}: observed peak {peak:.0f}GB/s at {peak_row['cores']} blocks; >=90% at {reached} blocks")
         report.add("summary", f"stream/{size:g}MiB/{policy}", "observed >=90% of own sweep peak", reached, "OK", "not proof of hardware saturation")
+
+    store = [row for row in report.metrics if row["pattern"] == "store"]
+    baseline = [row for row in report.metrics if row["pattern"] == "store/read-only"]
+    if store and baseline:
+        baseline_ms = min(row["ms"] for row in baseline)
+        best_ms = min(row["ms"] for row in store)
+        for row in sorted(store, key=lambda item: item["ms"]):
+            relative = row["ms"] / best_ms
+            added = row["ms"] - baseline_ms
+            print(
+                f"  store {row['size_mb']:g}MiB/{row['cores']}b/{row['policy']}: {row['ms'] * 1000:.1f}us, "
+                f"{relative:.2f}x of fastest store, +{added * 1000:.1f}us over read-only"
+            )
+            report.add(
+                "summary",
+                f"store/{row['size_mb']:g}MiB/{row['cores']}b/{row['policy']}",
+                "descriptive store comparison",
+                f"{relative:.2f}x fastest; +{added * 1000:.1f}us over read-only",
+                "OK",
+                "combined read/write time; not isolated store latency",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -605,18 +737,20 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
             raise ValueError("working-set sizes must be positive")
         if args.passes <= 0 or args.samples <= 0 or args.flush_mb <= 0:
             raise ValueError("--passes, --samples and --flush-mb must be positive")
-        if args.warmup < 0 or args.repeat < 0:
-            raise ValueError("--warmup and --repeat must be non-negative (0 selects do_bench auto mode)")
+        if args.warmup <= 0 or args.repeat <= 0:
+            raise ValueError("--warmup and --repeat must be positive; automatic counts are disabled for this experiment")
         for name in args.policies + [args.scaling_policy, args.scaling_reuse_policy, args.store_load_policy]:
             policy_value(name, "load")
         for name in args.store_policies:
             policy_value(name, "store")
         cores = resolve_cores(args.cores)
-        # Fail before allocating large tensors or compiling a long matrix.
+        # Validate geometry without constructing PrimFuncs: selected stages may
+        # not need stream/reuse kernels at all, and eager annotation resolution
+        # must not happen during argument validation.
         for blocks in cores:
-            stream_probe(blocks, 0, args.stream_mb << 20)
+            _stream_shape(blocks, args.stream_mb << 20)
         for size in args.reuse_mb + [args.store_mb]:
-            reuse_probe(1, 0, size << 20, 1)
+            _tile_shape(size << 20)
     except ValueError as err:
         parser.error(str(err))
     return cores
@@ -639,9 +773,15 @@ def main() -> int:
     parser.add_argument("--stream-mb", type=int, default=512, help="total stream buffer size in MiB")
     parser.add_argument("--store-mb", type=int, default=8, help="shared working-set size for the store stage")
     parser.add_argument("--passes", type=int, default=4, help="reuse passes per block")
-    parser.add_argument("--warmup", type=int, default=20, help="warmup launches per do_bench call; 0 selects auto")
-    parser.add_argument("--repeat", type=int, default=30, help="profiled launches per do_bench call; 0 selects auto")
-    parser.add_argument("--samples", type=int, default=3, help="independent complete do_bench samples per case")
+    parser.add_argument("--warmup", type=int, default=20, help="warmup launches before each timing sample")
+    parser.add_argument("--repeat", type=int, default=30, help="profiled launches in each timing sample")
+    parser.add_argument("--samples", type=int, default=3, help="independent complete timing samples per case")
+    parser.add_argument(
+        "--timing-backend",
+        choices=("auto", "msprof", "event"),
+        default="auto",
+        help="auto falls back to NPU events for the whole run when msprof captures no target kernels",
+    )
     parser.add_argument("--flush-mb", type=int, default=256, help="L2 flush buffer between msprof reps; raise it if L2 > 256 MiB")
     parser.add_argument("--quick", action="store_true", help="small smoke-run preset")
     parser.add_argument("--out-dir", type=Path, default=Path("l2_cache_multicore_out"))

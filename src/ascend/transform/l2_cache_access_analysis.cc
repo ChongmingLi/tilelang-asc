@@ -19,6 +19,7 @@
 
 #include "ascend/op/builtin.h"
 #include "ascend/op/copy.h"
+#include "op/builtin.h"
 #include "op/utils.h"
 #include "transform/common/int64_promoter.h"
 
@@ -57,6 +58,16 @@ int64_t LowerBound(const PrimExpr &expr, arith::Analyzer *ana) {
   }
   arith::ConstIntBound bound = ana->const_int_bound(expr);
   return bound->min_value > 0 ? bound->min_value : -1;
+}
+
+int64_t SaturatingAdd(int64_t a, int64_t b) {
+  if (a < 0 || b < 0) {
+    return -1;
+  }
+  if (a > std::numeric_limits<int64_t>::max() - b) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return a + b;
 }
 
 /*! \brief Multiply two lower bounds, propagating -1 and saturating. */
@@ -104,6 +115,21 @@ bool HasFloatNode(const PrimExpr &expr) {
   return has_float;
 }
 
+/*! \brief Whether any constraint can introduce a float into Z3's journal. */
+bool HasFloatNode(const ConstrSet &ctx) {
+  for (const Constr &constr : ctx.constrs_) {
+    if (constr.kind == Constr::kBindRange) {
+      if (HasFloatNode(constr.range->min) ||
+          HasFloatNode(constr.range->extent)) {
+        return true;
+      }
+    } else if (HasFloatNode(constr.value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /*! \brief A single-cell buffer in scope local or local.var, i.e. a T.alloc_var
  *         cell. */
 bool IsScalarBuffer(const Buffer &buffer) {
@@ -127,6 +153,36 @@ bool IsScalarBuffer(const Buffer &buffer) {
 // ============================================================================
 
 constexpr unsigned kProverRLimit = 50000;
+constexpr size_t kMaxProofQueries = 512;
+constexpr size_t kMaxNestedProofs = 4;
+
+/*! \brief Deterministic per-function bound on pairwise proof work. */
+struct ProofBudget {
+  size_t queries = 0;
+  size_t active = 0;
+  bool exhausted = false;
+};
+
+struct ProofQuery {
+  explicit ProofQuery(ProofBudget *budget) : budget(budget) {
+    if (budget->queries >= kMaxProofQueries ||
+        budget->active >= kMaxNestedProofs) {
+      budget->exhausted = true;
+      return;
+    }
+    ++budget->queries;
+    ++budget->active;
+    entered = true;
+  }
+  ~ProofQuery() {
+    if (entered) {
+      --budget->active;
+    }
+  }
+
+  ProofBudget *budget;
+  bool entered = false;
+};
 
 /*!
  * \brief Try to prove that two region instances never share an element.
@@ -143,8 +199,10 @@ bool ProveRegionsDisjoint(const Array<Range> &a, const ConstrSet &a_ctx,
                           const Map<Var, PrimExpr> &a_sub,
                           const Array<Range> &b, const ConstrSet &b_ctx,
                           const Map<Var, PrimExpr> &b_sub,
-                          const std::vector<Var> &differ) {
-  if (a.size() != b.size() || a.empty()) {
+                          const std::vector<Var> &differ,
+                          ProofBudget *budget) {
+  ProofQuery query(budget);
+  if (!query.entered || a.size() != b.size() || a.empty()) {
     return false;
   }
   Map<Var, PrimExpr> a_rename = a_sub;
@@ -187,7 +245,11 @@ bool ProveRegionsDisjoint(const Array<Range> &a, const ConstrSet &a_ctx,
   if (ana.CanProve(any_dim_disjoint)) {
     return true;
   }
-  if (HasFloatNode(any_dim_disjoint)) {
+  if (HasFloatNode(any_dim_disjoint) || HasFloatNode(a_local) ||
+      HasFloatNode(b_local) || HasFloatNode(instance_ctx)) {
+    // Z3 creates integer atoms for opaque expressions. Asking it to bound a
+    // floating-point atom is fatal, so an arithmetic non-proof is the final
+    // verdict for these contexts.
     return false;
   }
   return ana.z3_prover.CanProve(any_dim_disjoint);
@@ -209,12 +271,12 @@ void RenameBothSides(const std::vector<Var> &vars, Map<Var, PrimExpr> *a_sub,
  *        touch disjoint elements. The other instance variables are free.
  */
 bool ProveSelfDisjoint(const GMAccessSite &site,
-                       const std::vector<Var> &differ) {
+                       const std::vector<Var> &differ, ProofBudget *budget) {
   Map<Var, PrimExpr> a_sub, b_sub;
   RenameBothSides(site.loop_vars, &a_sub, &b_sub);
   RenameBothSides(site.block_vars, &a_sub, &b_sub);
   return ProveRegionsDisjoint(site.region, site.ctx, a_sub, site.region,
-                              site.ctx, b_sub, differ);
+                              site.ctx, b_sub, differ, budget);
 }
 
 /*!
@@ -227,20 +289,33 @@ bool ProveSelfDisjoint(const GMAccessSite &site,
  * which is the most common kind of reuse. Requiring a difference would hide
  * exactly those pairs and let a load that is read twice pass as one-pass.
  */
-bool ProveSitesDisjoint(const GMAccessSite &a, const GMAccessSite &b) {
-  // A different buffer object on the same storage (T.view, T.reshape) has
-  // another index space, so its ranges cannot be compared.
-  if (!a.buffer.same_as(b.buffer) || a.atomic || b.atomic ||
+bool ProveSitesDisjoint(const GMAccessSite &a, const GMAccessSite &b,
+                        ProofBudget *budget) {
+  if (!a.storage.same_as(b.storage) || a.atomic || b.atomic ||
       !a.region_resolved || !b.region_resolved) {
     return false;
+  }
+  Array<Range> a_region = a.region;
+  Array<Range> b_region = b.region;
+  if (!a.buffer.same_as(b.buffer)) {
+    // Different views have different index spaces. Compare their physical
+    // bounding intervals instead. Bounding boxes may introduce false overlap,
+    // but disjoint boxes are a sound proof for every contained access.
+    if (!a.storage_range_resolved || !b.storage_range_resolved) {
+      return false;
+    }
+    a_region = {Range::FromMinExtent(
+        a.storage_min_bit, a.storage_end_bit - a.storage_min_bit)};
+    b_region = {Range::FromMinExtent(
+        b.storage_min_bit, b.storage_end_bit - b.storage_min_bit)};
   }
   Map<Var, PrimExpr> a_sub, b_sub;
   RenameBothSides(a.loop_vars, &a_sub, &b_sub);
   RenameBothSides(a.block_vars, &a_sub, &b_sub);
   RenameBothSides(b.loop_vars, &a_sub, &b_sub);
   RenameBothSides(b.block_vars, &a_sub, &b_sub);
-  return ProveRegionsDisjoint(a.region, a.ctx, a_sub, b.region, b.ctx, b_sub,
-                              {});
+  return ProveRegionsDisjoint(a_region, a.ctx, a_sub, b_region, b.ctx, b_sub,
+                              {}, budget);
 }
 
 // ============================================================================
@@ -460,6 +535,7 @@ private:
 struct LoopFrame {
   Stmt node;
   Optional<Var> var;         // undefined for a while loop
+  Optional<PrimExpr> min;    // undefined for a while loop
   Optional<PrimExpr> extent; // undefined for a while loop
   Optional<PrimExpr> step;
   bool is_while = false;
@@ -468,6 +544,7 @@ struct LoopFrame {
 struct BlockFrame {
   Var var;
   PrimExpr extent;
+  bool is_subcore = false;
 };
 
 // Defined in section 6; the collector schedules them after its walk.
@@ -606,11 +683,19 @@ private:
  */
 class SiteCollector : public ConstrVisitor {
 public:
-  SiteCollector(const LoopStoreMap &stored_in_loop, const StorageSet &params)
-      : state_(stored_in_loop), params_(params) {}
+  SiteCollector(const LoopStoreMap &stored_in_loop, const StorageSet &params,
+                StorageSet non_restrict, StorageSet global_storages)
+      : state_(stored_in_loop), params_(params),
+        non_restrict_(std::move(non_restrict)),
+        global_storages_(std::move(global_storages)) {}
 
   L2AccessAnalysis Run(const Stmt &body) {
     (*this)(body);
+    for (const GMAccessSite &site : analysis_.sites) {
+      if (non_restrict_.count(site.storage) > 0) {
+        analysis_.unmodeled_storages.insert(site.storage);
+      }
+    }
     for (GMAccessSite &site : analysis_.sites) {
       ComputeFootprint(&site);
     }
@@ -626,6 +711,7 @@ private:
     LoopFrame frame;
     frame.node = loop;
     frame.var = op->loop_var;
+    frame.min = op->min;
     frame.extent = op->extent;
     frame.step = op->step;
     frames_.push_back(frame);
@@ -652,7 +738,7 @@ private:
     const bool is_block = op->attr_key == tirx::attr::thread_extent;
     if (is_block) {
       IterVar iv = Downcast<IterVar>(op->node);
-      BlockFrame frame{iv->var, op->value};
+      BlockFrame frame{iv->var, op->value, iv->thread_tag == "cthread"};
       block_frames_.push_back(frame);
     }
     ConstrVisitor::VisitStmt_(op);
@@ -679,11 +765,31 @@ private:
 
   void VisitStmt_(const SBlockNode *op) final {
     if (op->name_hint == "SIMT_VF" || op->name_hint == "SIMD_VF") {
-      // A vector region executes per thread, so the scalar writes inside it
-      // are not sequential state that this analysis can track.
+      // A vector region executes per thread, so scalar writes are not
+      // sequential state. Keep every GM access as an opaque alias even though
+      // its precise per-thread execution domain is outside this analysis. In
+      // particular, skipping the subtree must not make a neighbouring DMA load
+      // look like a one-pass stream.
       PostOrderVisit(op->body, [&](const ObjectRef &node) {
+        if (const auto *var = node.as<VarNode>()) {
+          const Var handle = GetRef<Var>(var);
+          if (handle.dtype().is_handle() && global_storages_.count(handle) > 0) {
+            analysis_.unmodeled_storages.insert(handle);
+          }
+        }
+        if (const auto *load = node.as<BufferLoadNode>()) {
+          if (IsGlobalBuffer(load->buffer)) {
+            analysis_.unmodeled_storages.insert(load->buffer->data);
+          }
+        }
         const auto *store = node.as<BufferStoreNode>();
-        if (store != nullptr && IsScalarBuffer(store->buffer)) {
+        if (store == nullptr) {
+          return;
+        }
+        if (IsGlobalBuffer(store->buffer)) {
+          analysis_.unmodeled_storages.insert(store->buffer->data);
+        }
+        if (IsScalarBuffer(store->buffer)) {
           state_.Invalidate(store->buffer->data);
         }
       });
@@ -700,17 +806,21 @@ private:
     ScalarMap then_state;
     {
       auto guard = MakeGuard(op->condition);
+      conditions_.push_back(op->condition);
       ++conditional_depth_;
       ConstrVisitor::VisitStmt(op->then_case);
       --conditional_depth_;
+      conditions_.pop_back();
       then_state = state_.Save();
     }
     ScalarMap else_state = before;
     if (op->else_case) {
       auto guard = MakeGuard(Not(op->condition));
+      conditions_.push_back(Not(op->condition));
       ++conditional_depth_;
       ConstrVisitor::VisitStmt(op->else_case.value());
       --conditional_depth_;
+      conditions_.pop_back();
       else_state = state_.Save();
     }
     state_.MergeBranches(before, then_state, else_state, op->condition);
@@ -734,6 +844,16 @@ private:
   void VisitExpr_(const BufferLoadNode *op) final {
     if (IsGlobalBuffer(op->buffer)) {
       analysis_.unmodeled_storages.insert(op->buffer->data);
+    }
+    ConstrVisitor::VisitExpr_(op);
+  }
+
+  void VisitExpr_(const VarNode *op) final {
+    const Var var = GetRef<Var>(op);
+    if (var.dtype().is_handle() && global_storages_.count(var) > 0) {
+      // A raw GM pointer can be advanced or reinterpreted by an extern call;
+      // structured accesses elsewhere in the kernel must not hide that escape.
+      analysis_.unmodeled_storages.insert(var);
     }
     ConstrVisitor::VisitExpr_(op);
   }
@@ -780,6 +900,7 @@ private:
 
     GMAccessSite site;
     site.call = GetRef<Call>(op);
+    site.order = analysis_.sites.size();
     site.buffer = gm_is_src ? copy->src : copy->dst;
     site.storage = site.buffer->data;
     site.path = path;
@@ -788,15 +909,32 @@ private:
         op->annotations.Get(kL2CacheCtrlAnnotation).has_value();
     site.atomic = !gm_is_src && atomic_armed_;
     site.conditional = conditional_depth_ > 0;
+    for (const PrimExpr &condition : conditions_) {
+      const std::optional<PrimExpr> resolved = ResolveIndex(condition);
+      if (!resolved.has_value()) {
+        site.guards_resolved = false;
+      } else {
+        site.guards.push_back(resolved.value());
+      }
+    }
     for (const LoopFrame &frame : frames_) {
       site.in_while = site.in_while || frame.is_while;
       if (frame.var.defined()) {
         site.loop_vars.push_back(frame.var.value());
+        site.loop_mins.push_back(frame.min.value());
         site.loop_extents.push_back(frame.extent.value());
         site.loop_steps.push_back(frame.step);
       }
     }
+    const bool cube_path =
+        path == DMAPath::kGMToL1 || path == DMAPath::kL0CToGM;
     for (const BlockFrame &frame : block_frames_) {
+      if (frame.is_subcore && cube_path) {
+        // GM->L1 and L0C->GM execute on the shared Cube side of a mixed
+        // kernel, not once per AIV cthread. Treating sid as an independent
+        // launch dimension would hide real query-streaming reuse proofs.
+        continue;
+      }
       site.block_vars.push_back(frame.var);
       site.block_extents.push_back(frame.extent);
     }
@@ -822,14 +960,60 @@ private:
     }
     site->region = Array<Range>(resolved.begin(), resolved.end());
     site->region_resolved = true;
+    ResolveStorageRange(site);
+  }
+
+  /*! \brief Compute a conservative physical hull for cross-view comparison. */
+  void ResolveStorageRange(GMAccessSite *site) {
+    const Buffer &buffer = site->buffer;
+    arith::Analyzer ana;
+    site->ctx.Populate(ana);
+    if (!buffer->strides.empty()) {
+      for (const PrimExpr &stride : buffer->strides) {
+        const std::optional<PrimExpr> resolved = ResolveIndex(stride);
+        if (!resolved.has_value() || !ana.CanProve(resolved.value() >= 0)) {
+          return;
+        }
+      }
+    }
+    Array<PrimExpr> min_indices;
+    Array<PrimExpr> max_indices;
+    for (const Range &range : site->region) {
+      if (!ana.CanProve(range->extent > 0)) {
+        return;
+      }
+      min_indices.push_back(range->min);
+      max_indices.push_back(range->min + range->extent - 1);
+    }
+    const Array<PrimExpr> min_offset = buffer->ElemOffset(min_indices);
+    const Array<PrimExpr> max_offset = buffer->ElemOffset(max_indices);
+    if (min_offset.size() != 1 || max_offset.size() != 1) {
+      return;
+    }
+    const std::optional<PrimExpr> min = ResolveIndex(min_offset[0]);
+    const std::optional<PrimExpr> max = ResolveIndex(max_offset[0]);
+    if (!min.has_value() || !max.has_value()) {
+      return;
+    }
+    const DataType bits_dtype = DataType::Int(64);
+    const int64_t element_bits = static_cast<int64_t>(buffer->dtype.bits()) *
+                                 buffer->dtype.lanes();
+    const PrimExpr element_bits_expr = IntImm(bits_dtype, element_bits);
+    site->storage_min_bit = cast(bits_dtype, min.value()) * element_bits_expr;
+    site->storage_end_bit =
+        (cast(bits_dtype, max.value()) + 1) * element_bits_expr;
+    site->storage_range_resolved = true;
   }
 
   ScalarState state_;
   const StorageSet &params_;
+  StorageSet non_restrict_;
+  StorageSet global_storages_;
   std::vector<LoopFrame> frames_;
   std::vector<BlockFrame> block_frames_;
   VarMap block_binds_;
   size_t conditional_depth_ = 0;
+  std::vector<PrimExpr> conditions_;
   bool atomic_armed_ = false;
   L2AccessAnalysis analysis_;
 };
@@ -837,6 +1021,76 @@ private:
 // ============================================================================
 // 6. Footprint and class
 // ============================================================================
+
+/*! \brief Period of a `loop_var % period == 0` guard, or -1. */
+int64_t ModuloZeroPeriod(const PrimExpr &guard, const Var &loop_var) {
+  const auto *eq = guard.as<EQNode>();
+  if (eq == nullptr) {
+    return -1;
+  }
+  PrimExpr modulo;
+  if (const int64_t *value = as_const_int(eq->a);
+      value != nullptr && *value == 0) {
+    modulo = eq->b;
+  } else if (const int64_t *value = as_const_int(eq->b);
+             value != nullptr && *value == 0) {
+    modulo = eq->a;
+  } else {
+    return -1;
+  }
+  PrimExpr dividend;
+  PrimExpr divisor;
+  if (const auto *op = modulo.as<FloorModNode>()) {
+    dividend = op->a;
+    divisor = op->b;
+  } else if (const auto *op = modulo.as<ModNode>()) {
+    dividend = op->a;
+    divisor = op->b;
+  } else {
+    return -1;
+  }
+  const int64_t *period = as_const_int(divisor);
+  return dividend.same_as(loop_var) && period != nullptr && *period > 0
+             ? *period
+             : -1;
+}
+
+/*! \brief Exact-domain divisors for every loop, or empty when unsupported. */
+std::vector<int64_t> ConditionalDivisors(const GMAccessSite &site) {
+  if (!site.conditional) {
+    return std::vector<int64_t>(site.loop_vars.size(), 1);
+  }
+  if (!site.guards_resolved) {
+    return {};
+  }
+  std::vector<int64_t> divisors(site.loop_vars.size(), 1);
+  for (const PrimExpr &guard : site.guards) {
+    bool matched = false;
+    for (size_t i = 0; i < site.loop_vars.size(); ++i) {
+      const int64_t period = ModuloZeroPeriod(guard, site.loop_vars[i]);
+      if (period < 0) {
+        continue;
+      }
+      const int64_t *min = as_const_int(site.loop_mins[i]);
+      const int64_t *step = site.loop_steps[i].defined()
+                                ? as_const_int(site.loop_steps[i].value())
+                                : nullptr;
+      if (min == nullptr || *min != 0 ||
+          (site.loop_steps[i].defined() &&
+           (step == nullptr || *step != 1)) ||
+          (divisors[i] != 1 && divisors[i] != period)) {
+        return {};
+      }
+      divisors[i] = period;
+      matched = true;
+      break;
+    }
+    if (!matched) {
+      return {};
+    }
+  }
+  return divisors;
+}
 
 /*! \brief Lower bounds of the bytes \p site transfers. */
 void ComputeFootprint(GMAccessSite *site) {
@@ -846,27 +1100,120 @@ void ComputeFootprint(GMAccessSite *site) {
   for (const Range &range : site->region) {
     elements = SaturatingMul(elements, LowerBound(range->extent, &ana));
   }
-  const int64_t elem_bits = std::max<int64_t>(site->buffer->dtype.bits(), 1);
+  const int64_t elem_bits = std::max<int64_t>(site->buffer->dtype.bits(), 1) *
+                            site->buffer->dtype.lanes();
   site->bytes_per_exec =
       elements < 0 ? -1 : SaturatingMul(elements, elem_bits) / 8;
+  const std::vector<int64_t> divisors = ConditionalDivisors(*site);
   int64_t total = site->bytes_per_exec;
   for (size_t i = 0; i < site->loop_extents.size(); ++i) {
-    total = SaturatingMul(total, TripCountLowerBound(site->loop_extents[i],
-                                                     site->loop_steps[i], &ana));
+    int64_t trips = TripCountLowerBound(site->loop_extents[i],
+                                        site->loop_steps[i], &ana);
+    if (!divisors.empty() && divisors[i] > 1 && trips > 0) {
+      // For min=0, step=1, this floor is a conservative lower bound of the
+      // exact number of iterations satisfying loop_var % period == 0.
+      trips /= divisors[i];
+    }
+    total = SaturatingMul(total, trips);
   }
   for (const PrimExpr &extent : site->block_extents) {
     total = SaturatingMul(total, LowerBound(extent, &ana));
   }
-  site->total_bytes = site->conditional ? -1 : total;
+  site->total_bytes = site->conditional && divisors.empty() ? -1 : total;
+}
+
+/*! \brief Prove overlap of two unconditional reads in corresponding iterations. */
+bool ProveSitesMustOverlap(const GMAccessSite &a, const GMAccessSite &b) {
+  if (!a.is_load || !b.is_load || !a.buffer.same_as(b.buffer) || a.atomic ||
+      b.atomic || a.conditional || b.conditional || a.in_while || b.in_while ||
+      !a.region_resolved || !b.region_resolved ||
+      a.loop_vars.size() != b.loop_vars.size() ||
+      a.block_vars.size() != b.block_vars.size()) {
+    return false;
+  }
+  Map<Var, PrimExpr> a_sub;
+  Map<Var, PrimExpr> b_sub;
+  for (size_t i = 0; i < a.loop_vars.size(); ++i) {
+    Var common("l2_reuse_loop_" + std::to_string(i), a.loop_vars[i].dtype());
+    a_sub.Set(a.loop_vars[i], common);
+    b_sub.Set(b.loop_vars[i], common);
+  }
+  for (size_t i = 0; i < a.block_vars.size(); ++i) {
+    Var common("l2_reuse_block_" + std::to_string(i), a.block_vars[i].dtype());
+    a_sub.Set(a.block_vars[i], common);
+    b_sub.Set(b.block_vars[i], common);
+  }
+  auto equal_after_substitution = [&](const PrimExpr &a_expr,
+                                      const PrimExpr &b_expr) {
+    return ExprDeepEqual()(Substitute(a_expr, a_sub),
+                           Substitute(b_expr, b_sub));
+  };
+  arith::Analyzer ana;
+  a.ctx.Populate(ana);
+  for (size_t i = 0; i < a.loop_vars.size(); ++i) {
+    if (!equal_after_substitution(a.loop_mins[i], b.loop_mins[i]) ||
+        !equal_after_substitution(a.loop_extents[i], b.loop_extents[i]) ||
+        a.loop_steps[i].defined() != b.loop_steps[i].defined() ||
+        LowerBound(a.loop_extents[i], &ana) <= 0) {
+      return false;
+    }
+    if (a.loop_steps[i].defined() &&
+        !equal_after_substitution(a.loop_steps[i].value(),
+                                  b.loop_steps[i].value())) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < a.block_vars.size(); ++i) {
+    if (!equal_after_substitution(a.block_extents[i], b.block_extents[i]) ||
+        LowerBound(a.block_extents[i], &ana) <= 0) {
+      return false;
+    }
+  }
+  if (a.region.size() != b.region.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.region.size(); ++i) {
+    if (!equal_after_substitution(a.region[i]->min, b.region[i]->min) ||
+        !equal_after_substitution(a.region[i]->extent, b.region[i]->extent)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/*! \brief Conservative lower bound of the distinct bytes a reuse site keeps. */
+int64_t ReusedWorkingSetLowerBound(const GMAccessSite &site) {
+  if (site.conditional || site.total_bytes <= 0) {
+    // A guarded or dynamically empty reuse site need not occupy L2 at all.
+    return -1;
+  }
+  int64_t working_set =
+      site.self_exclusive ? site.total_bytes : site.bytes_per_exec;
+  if (!site.self_exclusive && site.block_private) {
+    arith::Analyzer ana;
+    site.ctx.Populate(ana);
+    for (const PrimExpr &extent : site.block_extents) {
+      working_set = SaturatingMul(working_set, LowerBound(extent, &ana));
+    }
+  }
+  return working_set;
 }
 
 /*! \brief Assign the reuse class of every site in \p analysis. */
 void Classify(L2AccessAnalysis *analysis) {
   std::vector<GMAccessSite> &sites = analysis->sites;
-  for (size_t i = 0; i < sites.size(); ++i) {
-    GMAccessSite &site = sites[i];
+  ProofBudget budget;
+
+  // Phase 1 proves independence among executions of each site. A streaming
+  // verdict is provisional until phase 2 compares it with every other site on
+  // the same underlying storage.
+  for (GMAccessSite &site : sites) {
     if (site.explicit_ctrl) {
       site.cls = L2AccessClass::kExplicit;
+      continue;
+    }
+    if (budget.exhausted) {
+      site.note = "disjointness proof budget exhausted";
       continue;
     }
     if (site.in_while) {
@@ -877,18 +1224,33 @@ void Classify(L2AccessAnalysis *analysis) {
       site.note = "index reads unresolved state";
       continue;
     }
-    // Exclusive: no two executions of the site share an element.
+    if (site.buffer->dtype.bits() * site.buffer->dtype.lanes() < 8) {
+      // Distinct packed elements can share one physical byte. Element-wise
+      // disjointness is not byte-wise one-pass behaviour in that case.
+      site.note = "sub-byte accesses may share a physical byte";
+      continue;
+    }
     std::vector<Var> instance_vars = site.loop_vars;
     instance_vars.insert(instance_vars.end(), site.block_vars.begin(),
                          site.block_vars.end());
     const bool exclusive =
-        instance_vars.empty() || ProveSelfDisjoint(site, instance_vars);
+        instance_vars.empty() || ProveSelfDisjoint(site, instance_vars, &budget);
+    if (budget.exhausted) {
+      site.note = "disjointness proof budget exhausted";
+      continue;
+    }
+    site.self_exclusive = exclusive;
+    site.block_private = exclusive;
     if (!exclusive) {
-      const bool block_exclusive =
-          site.block_vars.empty() || ProveSelfDisjoint(site, site.block_vars);
-      site.cls = block_exclusive ? L2AccessClass::kReusePossible
-                                 : L2AccessClass::kSharedAcrossBlocks;
-      site.note = block_exclusive
+      site.block_private = site.block_vars.empty() ||
+                           ProveSelfDisjoint(site, site.block_vars, &budget);
+      if (budget.exhausted) {
+        site.note = "disjointness proof budget exhausted";
+        continue;
+      }
+      site.cls = site.block_private ? L2AccessClass::kReusePossible
+                                    : L2AccessClass::kSharedAcrossBlocks;
+      site.note = site.block_private
                       ? "iterations of one block may transfer the same bytes"
                       : "blocks may transfer the same bytes";
       continue;
@@ -897,7 +1259,9 @@ void Classify(L2AccessAnalysis *analysis) {
         analysis->unmodeled_storages.count(site.storage) > 0;
     bool any_other = false;
     for (size_t j = 0; j < sites.size(); ++j) {
-      any_other = any_other || (j != i && sites[j].storage.same_as(site.storage));
+      any_other = any_other ||
+                  (!sites[j].call.same_as(site.call) &&
+                   sites[j].storage.same_as(site.storage));
     }
     if (!site.is_load) {
       site.cls = (any_other || unmodeled) ? L2AccessClass::kWriteThenRead
@@ -908,24 +1272,121 @@ void Classify(L2AccessAnalysis *analysis) {
       site.note = "storage is also accessed outside DMA copies";
       continue;
     }
-    bool disjoint = true;
-    for (size_t j = 0; j < sites.size(); ++j) {
-      const GMAccessSite &other = sites[j];
-      if (j == i || !other.storage.same_as(site.storage)) {
-        continue;
-      }
-      if (!ProveSitesDisjoint(site, other)) {
-        disjoint = false;
-        break;
-      }
-    }
-    if (!disjoint) {
-      site.cls = L2AccessClass::kReusePossible;
-      site.note = "another site may touch the same bytes";
-      continue;
-    }
     site.cls = L2AccessClass::kStreaming;
   }
+
+  // Cache symmetric proofs: disjointness does not depend on which endpoint is
+  // visited first. This halves the quadratic portion of ordinary multi-copy
+  // kernels, while the global budget bounds adversarial cases. Once a possible
+  // overlap is found, further disjointness proofs are unnecessary for this
+  // site; exact read-read overlap checks can still discover retention pairs.
+  std::unordered_map<size_t, bool> pair_cache;
+  std::unordered_map<size_t, std::pair<size_t, size_t>> proven_reuse_pairs;
+  for (size_t i = 0; i < sites.size(); ++i) {
+    GMAccessSite &site = sites[i];
+    if (site.cls != L2AccessClass::kStreaming || !site.is_load) {
+      continue;
+    }
+    for (size_t j = 0; j < sites.size(); ++j) {
+      GMAccessSite &other = sites[j];
+      if (i == j || !other.storage.same_as(site.storage)) {
+        continue;
+      }
+      const size_t lo = std::min(i, j);
+      const size_t hi = std::max(i, j);
+      const size_t key = lo * sites.size() + hi;
+      if (site.cls == L2AccessClass::kStreaming) {
+        auto [it, inserted] = pair_cache.try_emplace(key, false);
+        if (inserted) {
+          it->second = ProveSitesDisjoint(site, other, &budget);
+        }
+        if (it->second) {
+          continue;
+        }
+        if (budget.exhausted) {
+          site.cls = L2AccessClass::kUnknown;
+          site.note = "disjointness proof budget exhausted";
+          break;
+        }
+        site.cls = L2AccessClass::kReusePossible;
+        site.note = "another site may touch the same bytes";
+      }
+      if (!ProveSitesMustOverlap(site, other)) {
+        continue;
+      }
+      proven_reuse_pairs.try_emplace(key, std::make_pair(i, j));
+      site.reuse_proven = true;
+      other.reuse_proven = true;
+      if (other.cls == L2AccessClass::kStreaming) {
+        // The earlier endpoint has already had its outer-loop iteration. It
+        // must be reclassified here as well, or A -> B -> A would bypass the
+        // first read despite the positive reuse proof.
+        other.cls = L2AccessClass::kReusePossible;
+        other.note = "another site may touch the same bytes";
+      }
+    }
+  }
+
+  // Retention is tied to a concrete read-read interval. Only streaming loads
+  // strictly between those reads can create pressure for that interval; total
+  // launch traffic before or after the reuse must not affect the decision.
+  for (const auto &[key, pair] : proven_reuse_pairs) {
+    GMAccessSite &first = sites[pair.first];
+    GMAccessSite &last = sites[pair.second];
+    const int64_t first_working_set = ReusedWorkingSetLowerBound(first);
+    const int64_t last_working_set = ReusedWorkingSetLowerBound(last);
+    if (first_working_set < 0 || last_working_set < 0) {
+      continue;
+    }
+    const size_t begin = std::min(first.order, last.order);
+    const size_t end = std::max(first.order, last.order);
+    int64_t streaming_between = 0;
+    for (const GMAccessSite &middle : sites) {
+      if (middle.order > begin && middle.order < end && middle.is_load &&
+          middle.cls == L2AccessClass::kStreaming && middle.total_bytes > 0) {
+        streaming_between =
+            SaturatingAdd(streaming_between, middle.total_bytes);
+      }
+    }
+    if (streaming_between <= 0) {
+      continue;
+    }
+    const int64_t pressure = SaturatingAdd(
+        std::min(first_working_set, last_working_set), streaming_between);
+    first.reuse_pressure_bytes =
+        std::max(first.reuse_pressure_bytes, pressure);
+    last.reuse_pressure_bytes = std::max(last.reuse_pressure_bytes, pressure);
+  }
+
+  using StorageBytes =
+      std::unordered_map<Var, int64_t, ObjectPtrHash, ObjectPtrEqual>;
+  StorageBytes reused_by_storage;
+  for (GMAccessSite &site : sites) {
+    if (!site.is_load || site.cls == L2AccessClass::kExplicit ||
+        analysis->unmodeled_storages.count(site.storage) > 0) {
+      continue;
+    }
+    if (site.cls == L2AccessClass::kStreaming && site.total_bytes >= 0) {
+      analysis->kernel_streaming_bytes = SaturatingAdd(
+          analysis->kernel_streaming_bytes, site.total_bytes);
+      continue;
+    }
+    if (site.cls != L2AccessClass::kReusePossible &&
+        site.cls != L2AccessClass::kSharedAcrossBlocks) {
+      continue;
+    }
+    const int64_t working_set = ReusedWorkingSetLowerBound(site);
+    if (working_set >= 0) {
+      auto [it, inserted] = reused_by_storage.try_emplace(site.storage, 0);
+      it->second = std::max(it->second, working_set);
+    }
+  }
+  for (const auto &[storage, bytes] : reused_by_storage) {
+    analysis->reused_working_set_bytes = SaturatingAdd(
+        analysis->reused_working_set_bytes, bytes);
+  }
+  analysis->proof_queries = budget.queries;
+  analysis->proof_budget_exhausted = budget.exhausted;
 }
 
 } // namespace
@@ -935,9 +1396,45 @@ L2AccessAnalysis L2AccessAnalysis::Analyze(const PrimFunc &func) {
   for (const Var &param : func->params) {
     params.insert(param);
   }
+  StorageSet non_restrict;
+  StorageSet global_storages;
+  for (const auto &[var, buffer] : func->buffer_map) {
+    if (IsGlobalBuffer(buffer)) {
+      global_storages.insert(var);
+    }
+  }
+  if (const auto vars = func->GetAttr<Array<Var>>(tl::attr::kNonRestrictParams)) {
+    for (const Var &var : vars.value()) {
+      non_restrict.insert(var);
+    }
+  }
+  PostOrderVisit(func->body, [&](const ObjectRef &node) {
+    if (const auto *load = node.as<BufferLoadNode>()) {
+      if (IsGlobalBuffer(load->buffer)) {
+        global_storages.insert(load->buffer->data);
+      }
+    }
+    if (const auto *store = node.as<BufferStoreNode>()) {
+      if (IsGlobalBuffer(store->buffer)) {
+        global_storages.insert(store->buffer->data);
+      }
+    }
+    const auto *block = node.as<SBlockNode>();
+    if (block == nullptr) {
+      return;
+    }
+    const auto it = block->annotations.find(tl::attr::kNonRestrictParams);
+    if (it == block->annotations.end()) {
+      return;
+    }
+    for (const Var &var : Downcast<Array<Var>>((*it).second)) {
+      non_restrict.insert(var);
+    }
+  });
   const LoopStoreMap stored_in_loop =
       LoopCarriedStoreCollector::Collect(func->body);
-  SiteCollector collector(stored_in_loop, params);
+  SiteCollector collector(stored_in_loop, params, std::move(non_restrict),
+                          std::move(global_storages));
   return collector.Run(func->body);
 }
 

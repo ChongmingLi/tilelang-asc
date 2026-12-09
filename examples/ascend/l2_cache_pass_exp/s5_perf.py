@@ -10,9 +10,13 @@ A/B         a 256 MiB-per-tensor vector add. ``off`` (path default), ``on``
 threshold   1 to 128 MiB per input tensor, modes 0 and 4 and the pass.
             Cold timing, and warm timing: a mode-0 reader loads the inputs
             right before the measured kernel, so they may still be in L2.
-            This is the situation the L2/4 bypass threshold exists for.
+            This is why an isolated small stream is not bypassed blindly.
+mixed       a 112 MiB working set is read before and after a 16 MiB stream;
+            bypassing the stream should reduce pollution of the reused set.
 operators   the repository's vecadd, rmsnorm and GEMM examples, pass off /
             on / experimental.
+flashmla    opt-in real prefill kernel: small bitwise correctness and a large
+            off/on comparison when the pass changes a DMA operand.
 
 Timings are reported, not judged, except where the docstring of a group says
 otherwise. Use --samples to raise the number of timing samples.
@@ -33,11 +37,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import common as C  # noqa: E402
-from cases import vecadd_stream  # noqa: E402
+from cases import mixed_reuse_stream, vecadd_stream  # noqa: E402
 
 MIB = 1 << 20
-GROUPS = ("ab", "threshold", "operators")
-THRESHOLD_MIB = 32  # the default profile bypasses from 32 MiB per site
+GROUPS = ("ab", "threshold", "mixed", "operators", "flashmla")
+THRESHOLD_TOTAL_MIB = 128  # the two independent input streams share one L2 capacity
 
 
 # do_bench backend of the cold timings; select_cold_backend() lowers it to
@@ -81,18 +85,28 @@ def select_cold_backend(rec: C.Recorder, args, torch) -> None:
     rec.extra["cold_timing"] = COLD_BACKEND
 
 
-def warm_pair(preload, fn, flush_mb: int, repeat: int) -> dict:
+def warm_pair(preload, fn, flush_mb: int, repeat: int, samples: int) -> dict:
     """Event time of ``preload(); fn()`` minus the time of ``preload()`` alone.
 
     do_bench flushes L2 before every repetition, so each timed pair starts
-    cold and the preload brings the inputs back into L2 for ``fn``.
+    cold and the preload brings the inputs back into L2 for ``fn``. Repeat the
+    complete measurement to retain the spread of the warm-cache estimate.
     """
     from tilelang.profiler import do_bench
 
     shared = dict(backend="event", _n_warmup=2, _n_repeat=repeat, cache_size=flush_mb, return_mode="median")
-    pair = float(do_bench(lambda: (preload(), fn()), **shared))
-    alone = float(do_bench(preload, **shared))
-    return {"pair_ms": pair, "preload_ms": alone, "delta_ms": pair - alone}
+    measurements = []
+    for _ in range(samples):
+        pair = float(do_bench(lambda: (preload(), fn()), **shared))
+        alone = float(do_bench(preload, **shared))
+        measurements.append({"pair_ms": pair, "preload_ms": alone, "delta_ms": pair - alone})
+    result = {"samples": measurements}
+    for key in ("pair_ms", "preload_ms", "delta_ms"):
+        values = [row[key] for row in measurements]
+        result[key] = statistics.median(values)
+        result[f"{key}_min"] = min(values)
+        result[f"{key}_max"] = max(values)
+    return result
 
 
 class Sampler:
@@ -111,11 +125,15 @@ class Sampler:
             rec.error(f"{label}: cold timing", C.describe_exception(err, 600))
             return {}
         medians = {}
+        details = {}
         for name, values in samples.items():
             valid = [value for value in values if math.isfinite(value) and value > 0]
             rec.check(f"{label}: cold timing is valid [{name}]", len(valid) == len(values) and bool(valid), "positive durations", values)
+            details[name] = {"samples_ms": values}
             if valid:
                 medians[name] = statistics.median(valid)
+                details[name].update({"median_ms": medians[name], "min_ms": min(valid), "max_ms": max(valid)})
+        rec.extra.setdefault("timing_samples", {})[label] = details
         return medians
 
 
@@ -202,7 +220,7 @@ def group_threshold(rec: C.Recorder, args, torch) -> None:
             rec.error(f"{label} {mib} MiB: compile", C.describe_exception(err, 900))
             continue
         operands = {name: _operands(kernel) for name, kernel in kernels.items()}
-        want = "manual_4" if mib >= THRESHOLD_MIB else "manual_0"
+        want = "manual_4" if 2 * mib >= THRESHOLD_TOTAL_MIB else "manual_0"
         rec.check(f"{label} {mib} MiB: the pass chooses {want}", operands["on"] == operands[want], operands[want], operands["on"])
 
         def runner(kernel, a=a, b=b):
@@ -216,7 +234,7 @@ def group_threshold(rec: C.Recorder, args, torch) -> None:
         try:
             pre = torch.zeros(n, device="npu")
             preload = lambda: kernels["manual_0"](a, b, pre)  # noqa: E731
-            row["warm_ms"] = {name: warm_pair(preload, fn, args.flush_mb, args.repeat) for name, fn in fns.items()}
+            row["warm_ms"] = {name: warm_pair(preload, fn, args.flush_mb, args.repeat, args.samples) for name, fn in fns.items()}
         except Exception as err:  # noqa: BLE001
             rec.skip(f"{label} {mib} MiB: warm timing", f"event timing unavailable: {C.describe_exception(err, 200)}")
         rows.append(row)
@@ -226,8 +244,38 @@ def group_threshold(rec: C.Recorder, args, torch) -> None:
     rec.extra["threshold"] = rows
     rec.extra["threshold_note"] = (
         "warm = event time of (mode-0 reader of the same inputs, then the kernel) minus the reader alone; "
-        "a warm advantage of mode 0 that vanishes well below 32 MiB would argue for a lower threshold"
+        "small isolated streams stay normal because the IR cannot prove their inputs are cold"
     )
+
+
+def group_mixed(rec: C.Recorder, args, torch) -> None:
+    """A 112 MiB reused set and a 16 MiB stream exercise kernel-level pressure."""
+    reuse_mib, stream_mib = 112, 16
+    label = f"mixed A{reuse_mib} MiB B{stream_mib} MiB"
+    specs = {
+        "off": ({}, lambda: mixed_reuse_stream(reuse_mib, stream_mib)),
+        "on": ({C.ENABLE: True}, lambda: mixed_reuse_stream(reuse_mib, stream_mib)),
+        "exp": ({C.ENABLE: True, C.EXPERIMENTAL: True}, lambda: mixed_reuse_stream(reuse_mib, stream_mib)),
+        "manual_4": ({}, lambda: mixed_reuse_stream(reuse_mib, stream_mib, ctrl_reuse=0, ctrl_stream=4)),
+        "manual_protect": ({}, lambda: mixed_reuse_stream(reuse_mib, stream_mib, ctrl_reuse=1, ctrl_stream=4)),
+    }
+    try:
+        kernels = {name: _compile(build(), config) for name, (config, build) in specs.items()}
+        a = torch.randn(reuse_mib * MIB // 4, device="npu")
+        b = torch.randn(stream_mib * MIB // 4, device="npu")
+    except Exception as err:  # noqa: BLE001
+        rec.error(f"{label}: compile", C.describe_exception(err, 900))
+        return
+    operands = {name: _operands(kernel) for name, kernel in kernels.items()}
+    rec.check(f"{label}: pass bypasses the stream and protects proven reuse", operands["on"] == operands["manual_protect"], operands["manual_protect"], operands["on"])
+    rec.check(f"{label}: experimental policy protects reuse", operands["exp"] == operands["manual_protect"], operands["manual_protect"], operands["exp"])
+    medians = Sampler(args).run(rec, label, {name: (lambda kernel=kernel: kernel(a, b)) for name, kernel in kernels.items()})
+    row = {"reuse_mib": reuse_mib, "stream_mib": stream_mib, "operands": operands, "cold_ms": medians}
+    for variant in ("on", "exp", "manual_protect"):
+        if variant in medians and "off" in medians:
+            row[f"{variant}_vs_off_pct"] = ratio(medians[variant], medians["off"])
+    rec.extra["mixed"] = row
+    print(f"  {label}: {json.dumps(row, indent=None)}")
 
 
 def _example(name: str):
@@ -305,8 +353,75 @@ def group_operators(rec: C.Recorder, args, torch) -> None:
     rec.extra["operators"] = rows
 
 
+def group_flashmla(rec: C.Recorder, args, torch) -> None:
+    """FlashMLA numerical equivalence and a large prefill A/B without reference code."""
+    from examples.ascend.flashmla.kernel import sparse_attention
+
+    def compile_case(nq, nk, topk, config):
+        # Match prefill.compile_prefill exactly, but pass the config directly:
+        # tilelang.compile does not inherit an ambient PassContext.
+        return C.tilelang().compile(
+            sparse_attention(nq, nk, topk, kv_format="bf16", sink=False, scale=0.5),
+            target="ascend",
+            out_idx=[5, 6, 7],
+            compile_flags=["-Ofast", "-mllvm", "-enable-hiipu-vf-loop-unroll"],
+            pass_configs=config,
+        )
+
+    configs = {"off": {}, "on": {C.ENABLE: True}}
+    try:
+        small = {name: compile_case(33, 128, 128, config) for name, config in configs.items()}
+        nq, nk, topk = 33, 128, 128
+        q = torch.zeros((nq, 64, 512), dtype=torch.bfloat16, device="npu")
+        q[:, 32:, :] = 1
+        kv = torch.zeros((nk, 512), dtype=torch.bfloat16, device="npu")
+        kv[64:] = 2
+        indices = torch.arange(topk, dtype=torch.int32, device="npu").expand(nq, topk).contiguous()
+        sink = torch.zeros(64, dtype=torch.float32, device="npu")
+        lengths = torch.full((nq,), topk, dtype=torch.int32, device="npu")
+        outputs = {name: kernel(q, kv, indices, sink, lengths) for name, kernel in small.items()}
+        same = all(torch.equal(got, expected) for got, expected in zip(outputs["on"], outputs["off"]))
+        rec.check("flashmla small prefill: outputs are bitwise identical", same, "bitwise identical", same)
+    except Exception as err:  # noqa: BLE001
+        rec.error("flashmla small prefill", C.describe_exception(err, 900))
+        return
+
+    nq, nk, topk = 4096, 4096, 640
+    try:
+        kernels = {name: compile_case(nq, nk, topk, config) for name, config in configs.items()}
+        q = torch.zeros((nq, 64, 512), dtype=torch.bfloat16, device="npu")
+        kv = torch.zeros((nk, 512), dtype=torch.bfloat16, device="npu")
+        indices = torch.arange(topk, dtype=torch.int32, device="npu").expand(nq, topk).contiguous()
+        sink = torch.zeros(64, dtype=torch.float32, device="npu")
+        lengths = torch.full((nq,), topk, dtype=torch.int32, device="npu")
+    except Exception as err:  # noqa: BLE001
+        rec.error("flashmla 4096x4096 prefill: compile", C.describe_exception(err, 900))
+        return
+    operands = {name: _operands(kernel) for name, kernel in kernels.items()}
+    row = {"shape": [nq, nk, topk], "small_bitwise_equal": same, "operands": operands, "source_changed": operands["on"] != operands["off"]}
+    if not row["source_changed"]:
+        rec.skip("flashmla 4096x4096 prefill: timing", "AutoL2Cache changed no DMA operand")
+    else:
+        try:
+            outputs = {name: kernel(q, kv, indices, sink, lengths) for name, kernel in kernels.items()}
+            large_same = all(torch.equal(got, expected) for got, expected in zip(outputs["on"], outputs["off"]))
+            rec.check("flashmla 4096x4096 prefill: outputs are bitwise identical", large_same, "bitwise identical", large_same)
+            row["large_bitwise_equal"] = large_same
+            del outputs
+        except Exception as err:  # noqa: BLE001
+            rec.error("flashmla 4096x4096 prefill: correctness", C.describe_exception(err, 900))
+            rec.extra["flashmla"] = row
+            return
+        medians = Sampler(args).run(rec, "flashmla 4096x4096 prefill", {name: (lambda kernel=kernel: kernel(q, kv, indices, sink, lengths)) for name, kernel in kernels.items()})
+        row["cold_ms"] = medians
+        if "on" in medians and "off" in medians:
+            row["on_vs_off_pct"] = ratio(medians["on"], medians["off"])
+    rec.extra["flashmla"] = row
+    print(f"  flashmla: {json.dumps(row, indent=None)}")
+
+
 def _add_arguments(parser) -> None:
-    parser.add_argument("--group", default="ab,threshold,operators", help="comma list: ab,threshold,operators")
+    parser.add_argument("--group", default="ab,threshold,mixed,operators", help="comma list: ab,threshold,mixed,operators,flashmla")
     parser.add_argument("--samples", type=int, default=3, help="cold timing samples per variant; the variants alternate within a sample")
     parser.add_argument("--warmup", type=int, default=5, help="warmup launches per timing")
     parser.add_argument("--repeat", type=int, default=10, help="timed launches per sample")
@@ -328,6 +443,10 @@ def main() -> int:
         rec.save(args.out_dir)
         return 0
     C.use_repo_tilelang()
+    # Native pass changes do not participate in the default kernel-cache key.
+    # Never time a stale binary produced by an earlier AutoL2Cache build.
+    C.tilelang().disable_cache()
+    rec.extra["kernel_cache"] = "disabled for fresh pass-off/pass-on codegen"
     import torch
 
     groups = {name.strip() for name in args.group.split(",") if name.strip()}
@@ -335,7 +454,7 @@ def main() -> int:
     if unknown:
         rec.error("groups", f"unknown groups {sorted(unknown)}; choose from {list(GROUPS)}")
     select_cold_backend(rec, args, torch)
-    runners = {"ab": group_ab, "threshold": group_threshold, "operators": group_operators}
+    runners = {"ab": group_ab, "threshold": group_threshold, "mixed": group_mixed, "operators": group_operators, "flashmla": group_flashmla}
     for group in GROUPS:
         if group in groups:
             runners[group](rec, args, torch)

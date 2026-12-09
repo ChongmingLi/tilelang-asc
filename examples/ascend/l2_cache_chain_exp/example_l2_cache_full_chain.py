@@ -24,20 +24,21 @@ DMA paths exercised (the only four that carry an L2 control field):
 Usage on an Ascend 950 host (repository root, from source build):
 
     # L1-L4 only: no NPU, no bisheng
-    python examples/ascend/example_l2_cache_full_chain.py
+    python examples/ascend/l2_cache_chain_exp/example_l2_cache_full_chain.py
 
     # everything, including device correctness and the msprof timing probe
-    python examples/ascend/example_l2_cache_full_chain.py --stage all \
+    python examples/ascend/l2_cache_chain_exp/example_l2_cache_full_chain.py --stage all \
         --run-device --bench
 
     # hardware behaviour only, sweep the working set to locate L2 capacity
-    python examples/ascend/example_l2_cache_full_chain.py --stage perf --bench \
+    python examples/ascend/l2_cache_chain_exp/example_l2_cache_full_chain.py --stage perf --bench \
         --reuse-sizes 4,8,16,32,64,128,192
 
 Policy values follow the dav-3510 (Ascend 950) enums, see
-``docs/l2_cache_ctrl_full_chain.md``:
+``tilelang/ascend/language/copy_op.py`` and ``src/ascend/op/copy.cc``:
 
-  LD (gm2ub, gm2l1): 0, 1, 2, 4, 5, 6
+  LD (gm2ub)        : 0, 1, 2, 4, 5, 6
+  LD (gm2l1)        : 0, 1, 2, 4
   ST (ub2gm)        : 0, 1, 2, 4, 12
   ST (l0c2gm)       : 0, 1, 2, 4
 
@@ -46,8 +47,8 @@ pushes the values dav-3510 does not define. That path is off by default: an
 undefined immediate can abort the device.
 """
 
-from __future__ import annotations
-
+# Keep annotations eager: nested PrimFunc shapes reference factory-local values, which
+# eager ``get_type_hints`` cannot resolve from postponed annotation strings.
 import argparse
 import json
 import os
@@ -66,7 +67,7 @@ except ModuleNotFoundError as err:  # pragma: no cover - environment guard
         f"error: {err}\n"
         "The interpreter resolved tilelang to a copy without the Ascend backend.\n"
         "Run from the repository root with the local package first:\n"
-        "    PYTHONPATH=. python examples/ascend/example_l2_cache_full_chain.py"
+        "    PYTHONPATH=. python examples/ascend/l2_cache_chain_exp/example_l2_cache_full_chain.py"
     ) from None
 
 # ---------------------------------------------------------------------------
@@ -490,11 +491,16 @@ def stage_device(report: Report, paths: list[str], include_illegal: bool) -> Non
         report.add("L5", "npu", "available", "unavailable", "SKIP")
         return
 
-    torch.manual_seed(0)
-    kv = torch.randn(ROWS, COLS, device="npu").to(torch.bfloat16)
-    a = torch.randn(M, K, device="npu").to(torch.bfloat16)
-    b = torch.randn(N, K, device="npu").to(torch.bfloat16)
-    ref = a.float() @ b.float().T
+    # Generate test data on CPU.  Some CANN installations do not provide the
+    # dynamic-shape StatelessNormal kernel used by ``torch.randn(device="npu")``.
+    generator = torch.Generator(device="cpu").manual_seed(0)
+    kv_cpu = torch.randn(ROWS, COLS, generator=generator, device="cpu").to(torch.bfloat16)
+    a_cpu = torch.randn(M, K, generator=generator, device="cpu").to(torch.bfloat16)
+    b_cpu = torch.randn(N, K, generator=generator, device="cpu").to(torch.bfloat16)
+    kv = kv_cpu.to("npu")
+    a = a_cpu.to("npu")
+    b = b_cpu.to("npu")
+    ref = a_cpu.float() @ b_cpu.float().T
 
     for path in paths:
         values = list(LEGAL[path])
@@ -564,24 +570,36 @@ def stage_perf(report: Report, args: argparse.Namespace) -> None:
         print(f"  SKIP: {err}")
         report.add("L6", "torch_npu", "importable", str(err), "SKIP")
         return
-    from tilelang.profiler import do_bench
+    from tilelang.profiler.msprof import bench_with_msprof
 
     if not torch.npu.is_available():
         print("  SKIP: no NPU visible")
         report.add("L6", "npu", "available", "unavailable", "SKIP")
         return
 
+    if args.bench_warmup <= 0 or args.bench_repeat <= 0:
+        raise SystemExit("--bench-warmup and --bench-repeat must be positive for the msprof stage")
+
     def measure(prog_builder, nbytes, ctrl, blocks):
         kernel = tilelang.compile(prog_builder(nbytes, ctrl, blocks), target="ascend", out_idx=None)
-        x = torch.randn(nbytes // 2, device="npu").to(torch.bfloat16)
-        ms = do_bench(
-            lambda: kernel(x),
-            backend="msprof",
-            _n_warmup=args.bench_warmup,
-            _n_repeat=args.bench_repeat,
-            cache_size=args.flush_mb,
-        )
-        del x
+        # The read-only probes do not consume values, so avoid both random
+        # initialization and the NPU StatelessNormal kernel entirely.
+        x = torch.empty(nbytes // 2, device="npu", dtype=torch.bfloat16)
+
+        def run():
+            return kernel(x)
+
+        run()
+        torch.npu.synchronize()
+        for _ in range(args.bench_warmup):
+            run()
+        torch.npu.synchronize()
+
+        # Call msprof directly.  do_bench pre-warms its generic flush buffer
+        # with an NPU reduction that is unavailable in some CANN installations.
+        cache = torch.empty(args.flush_mb * 1024 * 1024 // 4, dtype=torch.int32, device="npu")
+        ms = float(bench_with_msprof(run, cache, args.bench_repeat))
+        del cache, x
         return ms
 
     reuse_sizes = [int(s) * 1024 * 1024 for s in args.reuse_sizes.split(",")]
@@ -615,7 +633,7 @@ def stage_perf(report: Report, args: argparse.Namespace) -> None:
     print("\n  Interpretation: in A, normal_lv/pers should be far faster than notalloc_* while the")
     print("  working set fits L2; the size where the curves converge marks the L2 capacity. In B all")
     print("  policies move the same bytes, so a gap isolates the L2 allocation/management overhead.")
-    print("  normal_pers lines may also survive do_bench's flush kernel between reps.")
+    print("  normal_pers lines may also survive msprof's flush kernel between reps.")
 
 
 def _policy_value(name: str) -> int:

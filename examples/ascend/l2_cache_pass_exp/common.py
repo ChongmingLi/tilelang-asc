@@ -53,8 +53,8 @@ VARIANTS = ("off", "on", "exp")
 
 MIB = 1 << 20
 DEFAULT_L2_BYTES = 128 * MIB
-# Small enough that every classification case clears or misses the bypass
-# threshold on purpose; the threshold is L2/4 = 1 KiB.
+# Small enough that classification cases can construct whole-kernel cache
+# pressure cheaply; an isolated stream bypasses at the configured capacity.
 SMALL_L2_BYTES = 4096
 
 # L2 operand of each DMA builtin that reaches GM: operand kind, argument

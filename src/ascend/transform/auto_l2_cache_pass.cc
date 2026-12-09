@@ -6,8 +6,9 @@
  * GM access site and, for a site that carries no user l2_cache_ctrl, records
  * the policy verdict in that same l2_cache_ctrl annotation, which lowering
  * already reads. The feature therefore adds no rule to the shared lowering
- * code. Only a proven one-pass load changes the generated code unless the
- * experimental mode is on; every other verdict is a report.
+ * code. By default, only proven one-pass loads and read-read reuse under an
+ * intervening streaming-pressure interval change the generated code; every
+ * other verdict is a report unless experimental mode is on.
  *
  * A compiler-selected mode is indistinguishable from a user hint in the IR,
  * except for the l2_cache_policy_reason annotation that verbose mode adds.
@@ -189,6 +190,14 @@ tvm::transform::Pass AutoL2Cache(const String &arch) {
 
     const ascend::L2AccessAnalysis analysis =
         ascend::L2AccessAnalysis::Analyze(func);
+    if (verbose) {
+      LOG(INFO) << "[AutoL2Cache] kernel summary: streaming_bytes>="
+                << analysis.kernel_streaming_bytes
+                << ", reused_working_set_bytes>="
+                << analysis.reused_working_set_bytes << ", proof_queries="
+                << analysis.proof_queries << ", proof_budget_exhausted="
+                << analysis.proof_budget_exhausted;
+    }
     ascend::DecisionMap decisions;
     for (const ascend::GMAccessSite &site : analysis.sites) {
       // A mode this pass recorded reads as a user hint on a later run, so the
@@ -206,6 +215,10 @@ tvm::transform::Pass AutoL2Cache(const String &arch) {
       input.is_load = site.is_load;
       input.cls = site.cls;
       input.total_bytes = site.total_bytes;
+      input.kernel_streaming_bytes = analysis.kernel_streaming_bytes;
+      input.reused_working_set_bytes = analysis.reused_working_set_bytes;
+      input.reuse_proven = site.reuse_proven;
+      input.reuse_pressure_bytes = site.reuse_pressure_bytes;
       ascend::L2Decision decision =
           ascend::DecideL2CachePolicy(input, profile, experimental);
       if (!site.note.empty()) {

@@ -208,11 +208,11 @@ def _sweep_row(rec: C.Recorder, label: str, total: int, l2_bytes: int) -> dict:
 
 def run_sweeps(rec: C.Recorder) -> None:
     """Bypass threshold on the real profile: vary the footprint, then the capacity."""
-    # A1: default 128 MiB L2 (bypass from 32 MiB), footprint across the threshold.
+    # A1: default 128 MiB L2, footprint across the full-capacity threshold.
     rec.extra["sweep_footprint"] = [
         _sweep_row(rec, f"A1 footprint {mib:g} MiB", mib * MIB, C.DEFAULT_L2_BYTES) for mib in FOOTPRINT_SWEEP_MIB
     ]
-    # A2: fixed 64 MiB stream, L2 capacity across the threshold (bypass while L2 <= 256 MiB).
+    # A2: fixed 64 MiB stream, bypass while the configured L2 is <= 64 MiB.
     rec.extra["sweep_capacity"] = [
         _sweep_row(rec, f"A2 L2 {mib:g} MiB, 64 MiB stream", 64 * MIB, int(mib * MIB)) for mib in CAPACITY_SWEEP_MIB
     ]
