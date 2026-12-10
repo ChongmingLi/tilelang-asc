@@ -251,15 +251,7 @@ CASES: dict[str, Case] = {
         build=lambda: _shared(N_BIG),
         auto=[None],
         builtin={"tl.ascend_copy_gm_to_ubuf": [0]},
-        note="Every block reads X[0:tile] -> shared across blocks, keep default 0",
-    ),
-    "shared_experimental": Case(
-        name="shared_experimental",
-        build=lambda: _shared(N_BIG),
-        auto=[1],
-        builtin={"tl.ascend_copy_gm_to_ubuf": [1]},
-        config={"tl.auto_l2_cache_experimental": True},
-        note="Experimental rule: shared load gets NORMAL_LAST_VICTIM(1)",
+        note="Every block reads X[0:tile] -> unknown, keep default 0",
     ),
     "conditional": Case(
         name="conditional",
@@ -321,7 +313,7 @@ CASES: dict[str, Case] = {
         auto=[None, None, None],
         builtin={"tl.ascend_copy_gm_to_cbuf": [0, 0], "tl.ascend_copy_matrix_cc_to_gm": [0]},
         device=True,
-        note="Every block reads all of X and W (shared across blocks, default 0); fixpipe store default 0",
+        note="Every block reads all of X and W (unknown, default 0); fixpipe store default 0",
     ),
 }
 

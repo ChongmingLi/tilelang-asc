@@ -14,7 +14,6 @@ auto      the ``l2_cache_ctrl`` value the pass wrote. The pass stores it in the
           pass-off IR carries none at that site and the pass-on IR does.
 variant   off  : ``tl.enable_auto_l2_cache`` unset
           on   : ``tl.enable_auto_l2_cache=True``
-          exp  : on, plus ``tl.auto_l2_cache_experimental=True``
 """
 
 from __future__ import annotations
@@ -36,7 +35,6 @@ REPO_ROOT = EXP_DIR.parents[2]
 # PassContext keys, spelled as in tilelang/transform/pass_config.py.
 ENABLE = "tl.enable_auto_l2_cache"
 VERBOSE = "tl.auto_l2_cache_verbose"
-EXPERIMENTAL = "tl.auto_l2_cache_experimental"
 L2_SIZE = "tl.l2_cache_size_bytes"
 
 # Call annotations written by the pass (l2_cache_access_analysis.h,
@@ -49,7 +47,7 @@ ARCH = "dav-3510"
 OTHER_ARCH = "dav-c220"
 PASS_NAME = "tl.AutoL2Cache"
 COPY_OP = "tl.tileop.ascend_copy"
-VARIANTS = ("off", "on", "exp")
+VARIANTS = ("off", "on")
 
 MIB = 1 << 20
 DEFAULT_L2_BYTES = 128 * MIB
@@ -101,8 +99,6 @@ def variant_config(variant: str, l2_bytes: int | None = None, verbose: bool = Fa
     enabled = variant != "off" if enable is None else enable
     if enabled:
         config[ENABLE] = True
-    if variant == "exp":
-        config[EXPERIMENTAL] = True
     if l2_bytes is not None:
         config[L2_SIZE] = int(l2_bytes)
     if verbose:

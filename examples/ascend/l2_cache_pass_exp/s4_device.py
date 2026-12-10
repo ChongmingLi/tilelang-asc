@@ -1,11 +1,11 @@
 """S4: device correctness on the NPU.
 
-Every case of cases.py is compiled three times through ``tilelang.compile``
-(pass off, on, on + experimental) and run on the device with the same inputs:
+Every case of cases.py is compiled twice through ``tilelang.compile``
+(pass off and on) and run on the device with the same inputs:
 
 1. the device source the JIT built must carry the L2 operands S2 recorded for
    that variant, so the run is known to use the code that was analysed;
-2. every output must be bitwise identical across the three variants: the pass
+2. every output must be bitwise identical across the two variants: the pass
    only changes how DMA uses L2, which must not change any result bit;
 3. the result must match the reference of the case (bitwise, or within the
    tolerance the case declares).
@@ -105,7 +105,7 @@ def run_case(rec: C.Recorder, case, analysed: dict | None) -> None:
             continue
         rec.check(f"{name}: device source carries the analysed operands [{variant}]", printed == want, want, printed)
 
-    for variant in ("on", "exp"):
+    for variant in ("on",):
         same = all(torch.equal(outputs[variant][out], outputs["off"][out]) for out in case.outputs)
         different = "different" if not same else "identical"
         rec.check(f"{name}: outputs are bitwise identical to pass-off [{variant}]", same, "bitwise identical", different)
@@ -138,7 +138,7 @@ def run_case(rec: C.Recorder, case, analysed: dict | None) -> None:
 
 
 def main() -> int:
-    rec = C.Recorder("S4", "设备正确性：三种变体逐位一致并与参考值相符")
+    rec = C.Recorder("S4", "设备正确性：两种变体逐位一致并与参考值相符")
     args, only = C.parse_stage_args("S4", __doc__)
     if not C.npu_available():
         rec.skip("NPU", "no NPU visible; S4 needs a device")
@@ -164,4 +164,4 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as err:  # noqa: BLE001 - keep the failure in the summary
-        sys.exit(C.crash_report("S4", "设备正确性：三种变体逐位一致并与参考值相符", err))
+        sys.exit(C.crash_report("S4", "设备正确性：两种变体逐位一致并与参考值相符", err))

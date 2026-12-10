@@ -89,24 +89,20 @@ class PassConfigKey(str, Enum):
     """Let the Ascend AutoL2Cache pass select the L2 cache mode of DMA copies
     from their access pattern. Default: False (opt-in).
 
-    A proven one-pass GM load whose footprint reaches a quarter of the L2
-    capacity is lowered with NOTALLOC_KEEP; every other copy keeps its path
-    default unless ``TL_AUTO_L2_CACHE_EXPERIMENTAL`` is set, and an explicit
-    ``T.copy(..., l2_cache_ctrl=...)`` always wins.
+    A proven one-pass GM load is lowered with NOTALLOC_KEEP once the kernel's
+    streaming footprint plus its reused working set reaches the L2 capacity,
+    and a load with a proven read-read reuse under streaming pressure is
+    lowered with NORMAL_LAST_VICTIM. Every other copy keeps its path default,
+    and an explicit ``T.copy(..., l2_cache_ctrl=...)`` always wins.
     """
 
     TL_AUTO_L2_CACHE_VERBOSE = "tl.auto_l2_cache_verbose"
     """Log the verdict of every GM access site and annotate each analyzed copy
     with ``l2_cache_policy_reason``. Default: False."""
 
-    TL_AUTO_L2_CACHE_EXPERIMENTAL = "tl.auto_l2_cache_experimental"
-    """Also apply the trial modes: NORMAL_LAST_VICTIM for loads shared across
-    blocks and for stores whose storage is read back. The two rules have no
-    performance data yet. Default: False."""
-
     TL_L2_CACHE_SIZE_BYTES = "tl.l2_cache_size_bytes"
-    """L2 capacity in bytes used by AutoL2Cache; the bypass threshold is a
-    quarter of it. Default: the dav-3510 profile (128 MiB)."""
+    """L2 capacity in bytes used by AutoL2Cache; it is also the bypass
+    threshold. Default: the dav-3510 profile (128 MiB)."""
 
 
     TL_ENABLE_AUTO_WARP_SPECIALIZATION = "tl.enable_auto_warp_specialization"

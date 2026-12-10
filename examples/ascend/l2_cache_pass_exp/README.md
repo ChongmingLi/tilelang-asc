@@ -49,18 +49,17 @@ NPU 上的结果与耗时                              ── S4 / S5
 |---|---|---|---|
 | S0 | `s0_env.py` | tilelang 已构建（设备编译自检另需 bisheng） | 环境自检：导入的是本仓库的 tilelang、Ascend 后端与 pass 已编入、流水线按开关插入 pass |
 | S1 | pytest | tilelang 已构建 | 运行 `testing/ascend/transform/test_ascend_auto_l2_cache.py` |
-| S2 | `s2_static_chain.py` | tilelang 已构建 | 每个用例降低三种变体，逐层核对 L2 操作数；verbose 原因；阈值扫描 |
+| S2 | `s2_static_chain.py` | tilelang 已构建 | 每个用例降低两种变体，逐层核对 L2 操作数；verbose 原因；阈值扫描 |
 | S3 | `s3_binary.py` | S2 + bisheng | 用 JIT 相同的方式把 S2 的源码编成设备 ELF，比较指纹 |
-| S4 | `s4_device.py` | S2 + NPU | 三种变体在 NPU 上运行，输出逐位一致并与参考值相符 |
+| S4 | `s4_device.py` | S2 + NPU | 两种变体在 NPU 上运行，输出逐位一致并与参考值相符 |
 | S5 | `s5_perf.py` | NPU | A/B、阈值扫描（冷/热两种 L2 状态）、仓库自带算子的性能 |
 
-三种变体的含义：
+两种变体的含义：
 
 | 变体 | PassContext 配置 |
 |---|---|
 | `off` | 不设置开关（pass 不运行） |
 | `on` | `tl.enable_auto_l2_cache=True` |
-| `exp` | 在 `on` 的基础上加 `tl.auto_l2_cache_experimental=True` |
 
 ## 3. 如何区分"用户写的值"和"pass 写的值"
 
@@ -170,7 +169,7 @@ python examples/ascend/l2_cache_pass_exp/s5_perf.py --out-dir l2_cache_pass_exp_
    `off` 时每个操作数必须是路径默认值（`gm2ub=0`、`ub2gm=4`、`gm2l1=0`、`l0c2gm=0`）或用户提示；
 7. **AscendC 源码**：降低后 IR 里的每个操作数都必须在源码中以
    `static_cast<asc_(load|store)_l2_cache_mode>(N)` 的形式出现，反之源码里不能多出 IR 里没有的值；
-8. **源码是否变化**：`on`/`exp` 的源码是否与 `off` 不同，必须与期望一致。
+8. **源码是否变化**：`on` 的源码是否与 `off` 不同，必须与期望一致。
 
 最后在真实的 128 MiB profile 上扫描阈值：
 
@@ -194,10 +193,10 @@ ELF 保存在 `<out>/bin/<用例>.<变体>.aibin`，需要在指令层面确认�
 
 ### S4 设备正确性
 
-每个用例通过 `tilelang.compile` 编译三种变体，用同一组随机输入运行：
+每个用例通过 `tilelang.compile` 编译两种变体，用同一组随机输入运行：
 
 1. JIT 实际编译的设备源码中的 L2 操作数，必须与 S2 为该变体记录的一致；
-2. `on`、`exp` 的每个输出必须与 `off` **逐位相同**（pass 只改变 DMA 使用 L2 的方式）；
+2. `on` 的每个输出必须与 `off` **逐位相同**（pass 只改变 DMA 使用 L2 的方式）；
 3. 输出必须与参考值相符：拷贝类逐位相等，GEMM 允许 `rtol=atol=2e-2`。
    如果 `off` 本身就与参考值不符，记为警告（kernel 或参考值的问题，与 pass 无关）。
 
@@ -207,7 +206,7 @@ ELF 保存在 `<out>/bin/<用例>.<变体>.aibin`，需要在指令层面确认�
 
 | 组 | 内容 | 用途 |
 |---|---|---|
-| A/B | 256 MiB/张量的向量加：`off`、`on`、`exp`，以及把同样的模式写成用户提示的 `manual_0`、`manual_4` | 确认 pass 选出的代码与手写提示的代码操作数相同、耗时相当 |
+| A/B | 256 MiB/张量的向量加：`off`、`on`，以及把同样的模式写成用户提示的 `manual_0`、`manual_4` | 确认 pass 选出的代码与手写提示的代码操作数相同、耗时相当 |
 | 阈值 | 每个输入张量 1–128 MiB，模式 0、模式 4、`on` 三种；冷 L2 和热 L2 两种条件 | 小流式输入为何不能盲目旁路 |
 | Mixed | 先读 112 MiB A，再流式读 16 MiB B，最后重读 A | 验证旁路 B 能否减少 A 的缓存污染 |
 | 算子 | 仓库自带的 `example_vecadd`、`example_rmsnorm`、`example_gemm` | 真实算子上是否变慢 |
@@ -227,24 +226,24 @@ ELF 保存在 `<out>/bin/<用例>.<变体>.aibin`，需要在指令层面确认�
 除特别说明外，用例都把 L2 容量设为 4 KiB，这样很小的输入就能构造 kernel 级缓存压力并看出分类结果。
 "写入"一列是 pass 写入的 `l2_cache_ctrl` 值，"无"表示 pass 不写入、保持路径默认值。
 
-| 用例 | 访问模式 | `on` 写入 | `exp` 写入 | verbose 原因关键词 |
-|---|---|---|---|---|
-| `stream_load` | 每个 block 读自己的切片一次 | 4 | 4 | bypasses L2 |
-| `stream_small` | 512 字节的流式读，低于阈值 | 无 | 无 | below the bypass threshold |
-| `shared_across_blocks` | 所有 block 读同一个 tile | 无 | 1 | shared across blocks |
-| `reuse_within_block` | 同一个 block 反复读自己的 tile | 无 | 无 | reuse possible |
-| `scalar_index_inlined` | 下标来自值已知的标量单元 | 4 | 4 | bypasses L2 |
-| `scalar_index_loop_carried` | 包住拷贝的循环改写了下标单元 | 无 | 无 | unresolved state |
-| `conditional_copy` | 拷贝位于运行时 `if` 内 | 无 | 无 | unknown footprint |
-| `copy_out` | 流式读 + 只写一次的 store | 读 4，写 无 | 同 `on` | bypasses L2、write-once store |
-| `store_then_read` | store 之后再把输出读回来 | 读 4，写 无 | 读 4，写 1 | bypasses L2、write then read |
-| `user_hint_wins` | 用户指定 `l2_cache_ctrl=2` | 保留用户的 2 | 同 `on` | explicit |
-| `two_disjoint_loads` | 两条语句读不相交的区间 | 4、4 | 4、4 | bypasses L2 |
-| `same_bytes_twice` | 两条语句读同一区间 | 无、无 | 无、无 | another site may touch the same bytes |
-| `while_copy` | 拷贝位于 `while` 循环内 | 无 | 无 | inside a while loop |
-| `opaque_index` | 下标依赖从 GM 读入的值 | 无 | 无 | unresolved state |
-| `symbolic_trips` | 循环次数是 kernel 参数 | 无 | 无 | unknown footprint |
-| `block_private_gemm` | GM→L1：X 为各 block 私有，W 被所有 block 读取；L0C→GM store | X 4，W 无，C 无 | X 4，W 1，C 无 | bypasses L2、shared across blocks、write-once store |
+| 用例 | 访问模式 | `on` 写入 | verbose 原因关键词 |
+|---|---|---|---|
+| `stream_load` | 每个 block 读自己的切片一次 | 4 | bypasses L2 |
+| `stream_small` | 512 字节的流式读，低于阈值 | 无 | below the bypass threshold |
+| `shared_across_blocks` | 所有 block 读同一个 tile | 无 | blocks may transfer the same bytes |
+| `reuse_within_block` | 同一个 block 反复读自己的 tile | 无 | reuse possible |
+| `scalar_index_inlined` | 下标来自值已知的标量单元 | 4 | bypasses L2 |
+| `scalar_index_loop_carried` | 包住拷贝的循环改写了下标单元 | 无 | unresolved state |
+| `conditional_copy` | 拷贝位于运行时 `if` 内 | 无 | unknown footprint |
+| `copy_out` | 流式读 + 只写一次的 store | 读 4，写 无 | bypasses L2、write-once store |
+| `store_then_read` | store 之后再把输出读回来 | 读 4，写 无 | bypasses L2、write-once store |
+| `user_hint_wins` | 用户指定 `l2_cache_ctrl=2` | 保留用户的 2 | explicit |
+| `two_disjoint_loads` | 两条语句读不相交的区间 | 4、4 | bypasses L2 |
+| `same_bytes_twice` | 两条语句读同一区间 | 无、无 | another site may touch the same bytes |
+| `while_copy` | 拷贝位于 `while` 循环内 | 无 | inside a while loop |
+| `opaque_index` | 下标依赖从 GM 读入的值 | 无 | unresolved state |
+| `symbolic_trips` | 循环次数是 kernel 参数 | 无 | unknown footprint |
+| `block_private_gemm` | GM→L1：X 为各 block 私有，W 被所有 block 读取；L0C→GM store | X 4，W 无，C 无 | bypasses L2、blocks may transfer the same bytes、write-once store |
 
 对应降低后的操作数（`on`）：`stream_load` 等向量用例为 `gm2ub=[4]`；`copy_out` 为
 `gm2ub=[4]`、`ub2gm=[4]`；`block_private_gemm` 为 `gm2l1=[0, 4]`、`l0c2gm=[0]`。

@@ -31,13 +31,11 @@ constexpr int kL2NormalLastVictim = 1;
 
 /*! \brief How one DMA copy uses the bytes of a GM access site. */
 enum class L2AccessClass {
-  kExplicit,           /*!< carries a user l2_cache_ctrl; never rewritten */
-  kUnknown,            /*!< index, footprint or reuse cannot be analyzed */
-  kStreaming,          /*!< each byte is transferred exactly once per launch */
-  kSharedAcrossBlocks, /*!< two blocks may transfer the same bytes */
-  kReusePossible,      /*!< one block may transfer the same bytes twice */
-  kWriteOnce,          /*!< store; nothing else touches the storage */
-  kWriteThenRead,      /*!< store; another access touches the storage */
+  kExplicit,      /*!< carries a user l2_cache_ctrl; never rewritten */
+  kUnknown,       /*!< index, footprint or reuse cannot be analyzed */
+  kStreaming,     /*!< each byte is transferred exactly once per launch */
+  kReusePossible, /*!< one block may transfer the same bytes twice */
+  kWriteOnce,     /*!< GM store; the policy keeps the path default */
 };
 
 /*! \brief DMA routes that cross GM. Only these have an L2 cache operand. */
@@ -118,11 +116,10 @@ const char *L2AccessClassName(L2AccessClass cls);
  * \brief Choose the cache mode for one GM access site.
  * \param input Access summary of the site.
  * \param profile Hardware profile of the target.
- * \param experimental Also apply the trial modes of the report-only classes.
  * \return The mode to record, with the reason for the verdict.
  */
 L2Decision DecideL2CachePolicy(const L2PolicyInput &input,
-                               const L2HwProfile &profile, bool experimental);
+                               const L2HwProfile &profile);
 
 } // namespace ascend
 } // namespace tl

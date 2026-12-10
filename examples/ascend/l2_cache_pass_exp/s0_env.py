@@ -47,15 +47,15 @@ def main() -> int:
 
             rec.check("Ascend backend is compiled in", ascend_backend_compiled())
             keys = {key.value for key in PassConfigKey}
-            wanted = {C.ENABLE, C.VERBOSE, C.EXPERIMENTAL, C.L2_SIZE}
-            rec.check("the four PassContext keys exist", wanted <= keys, sorted(wanted), sorted(wanted & keys))
+            wanted = {C.ENABLE, C.VERBOSE, C.L2_SIZE}
+            rec.check("the three PassContext keys exist", wanted <= keys, sorted(wanted), sorted(wanted & keys))
 
             from tilelang.ascend import transform
 
             rec.check("transform.AutoL2Cache is registered", callable(getattr(transform, "AutoL2Cache", None)))
-            bypass = transform.L2DecideCachePolicyMode(ROUTE_GM_TO_UB, True, CLS_STREAMING, 128 << 20, C.DEFAULT_L2_BYTES, False)
-            small = transform.L2DecideCachePolicyMode(ROUTE_GM_TO_UB, True, CLS_STREAMING, 64 << 20, C.DEFAULT_L2_BYTES, False)
-            unknown = transform.L2DecideCachePolicyMode(ROUTE_GM_TO_UB, True, CLS_UNKNOWN, 64 << 20, C.DEFAULT_L2_BYTES, False)
+            bypass = transform.L2DecideCachePolicyMode(ROUTE_GM_TO_UB, True, CLS_STREAMING, 128 << 20, C.DEFAULT_L2_BYTES)
+            small = transform.L2DecideCachePolicyMode(ROUTE_GM_TO_UB, True, CLS_STREAMING, 64 << 20, C.DEFAULT_L2_BYTES)
+            unknown = transform.L2DecideCachePolicyMode(ROUTE_GM_TO_UB, True, CLS_UNKNOWN, 64 << 20, C.DEFAULT_L2_BYTES)
             rec.check("policy: a 128 MiB streaming load bypasses a 128 MiB L2", bypass == 4, 4, bypass)
             rec.check("policy: an isolated 64 MiB stream keeps the default", small == -1, -1, small)
             rec.check("policy: an unproven load records no mode", unknown == -1, -1, unknown)

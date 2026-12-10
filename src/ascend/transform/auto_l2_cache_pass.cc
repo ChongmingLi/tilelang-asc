@@ -6,9 +6,9 @@
  * GM access site and, for a site that carries no user l2_cache_ctrl, records
  * the policy verdict in that same l2_cache_ctrl annotation, which lowering
  * already reads. The feature therefore adds no rule to the shared lowering
- * code. By default, only proven one-pass loads and read-read reuse under an
- * intervening streaming-pressure interval change the generated code; every
- * other verdict is a report unless experimental mode is on.
+ * code. Only proven one-pass loads and read-read reuse under an intervening
+ * streaming-pressure interval change the generated code; every other verdict
+ * keeps the path default and is a report in verbose mode.
  *
  * A compiler-selected mode is indistinguishable from a user hint in the IR,
  * except for the l2_cache_policy_reason annotation that verbose mode adds.
@@ -107,13 +107,12 @@ L2Route ToRoute(DMAPath path) {
  *         tests and probe programs that have no IR to analyze. */
 L2Decision DecideFromIntegers(int64_t route, bool is_load, int64_t cls,
                               int64_t total_bytes,
-                              int64_t l2_capacity_bytes,
-                              bool experimental) {
+                              int64_t l2_capacity_bytes) {
   ICHECK_GE(route, 0);
   ICHECK_LT(route, static_cast<int64_t>(L2Route::kL0CToGM) + 1)
       << "AutoL2Cache: unknown DMA route " << route;
   ICHECK_GE(cls, 0);
-  ICHECK_LT(cls, static_cast<int64_t>(L2AccessClass::kWriteThenRead) + 1)
+  ICHECK_LT(cls, static_cast<int64_t>(L2AccessClass::kWriteOnce) + 1)
       << "AutoL2Cache: unknown access class " << cls;
   L2HwProfile profile = *L2HwProfile::Get("dav-3510");
   ICHECK(l2_capacity_bytes >= 0) << "AutoL2Cache: negative L2 capacity";
@@ -123,27 +122,25 @@ L2Decision DecideFromIntegers(int64_t route, bool is_load, int64_t cls,
   input.is_load = is_load;
   input.cls = static_cast<L2AccessClass>(cls);
   input.total_bytes = total_bytes;
-  return DecideL2CachePolicy(input, profile, experimental);
+  return DecideL2CachePolicy(input, profile);
 }
 
 /*! \brief Mode the policy selects, or -1 when it records none. */
 int64_t L2DecideCachePolicyMode(int64_t route, bool is_load, int64_t cls,
                                 int64_t total_bytes,
-                                int64_t l2_capacity_bytes,
-                                bool experimental) {
-  const L2Decision decision =
-      DecideFromIntegers(route, is_load, cls, total_bytes,
-                         l2_capacity_bytes, experimental);
+                                int64_t l2_capacity_bytes) {
+  const L2Decision decision = DecideFromIntegers(route, is_load, cls,
+                                                 total_bytes,
+                                                 l2_capacity_bytes);
   return decision.mode.has_value() ? decision.mode.value() : -1;
 }
 
 /*! \brief Reason the policy attaches to its verdict. */
 std::string L2DecideCachePolicyReason(int64_t route, bool is_load,
                                       int64_t cls, int64_t total_bytes,
-                                      int64_t l2_capacity_bytes,
-                                      bool experimental) {
+                                      int64_t l2_capacity_bytes) {
   return DecideFromIntegers(route, is_load, cls, total_bytes,
-                            l2_capacity_bytes, experimental)
+                            l2_capacity_bytes)
       .reason;
 }
 
@@ -160,9 +157,8 @@ using namespace tirx::transform;
  *
  * An arch without a verified hardware profile leaves the function unchanged.
  * PassContext options:
- *   tl.l2_cache_size_bytes       overrides the profile's L2 capacity
- *   tl.auto_l2_cache_verbose     log every verdict and record its reason
- *   tl.auto_l2_cache_experimental  also apply the trial modes
+ *   tl.l2_cache_size_bytes   overrides the profile's L2 capacity
+ *   tl.auto_l2_cache_verbose log every verdict and record its reason
  */
 tvm::transform::Pass AutoL2Cache(const String &arch) {
   auto pass_func = [arch](PrimFunc func, const IRModule &,
@@ -184,9 +180,6 @@ tvm::transform::Pass AutoL2Cache(const String &arch) {
     }
     const bool verbose =
         ctx->GetConfig<Bool>(kAutoL2CacheVerbose, Bool(false)).value();
-    const bool experimental =
-        ctx->GetConfig<Bool>(kAutoL2CacheExperimental, Bool(false))
-            .value();
 
     const ascend::L2AccessAnalysis analysis =
         ascend::L2AccessAnalysis::Analyze(func);
@@ -220,7 +213,7 @@ tvm::transform::Pass AutoL2Cache(const String &arch) {
       input.reuse_proven = site.reuse_proven;
       input.reuse_pressure_bytes = site.reuse_pressure_bytes;
       ascend::L2Decision decision =
-          ascend::DecideL2CachePolicy(input, profile, experimental);
+          ascend::DecideL2CachePolicy(input, profile);
       if (!site.note.empty()) {
         decision.reason += " (" + site.note + ")";
       }

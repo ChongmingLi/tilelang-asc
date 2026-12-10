@@ -13,10 +13,9 @@ USER_KEY = "l2_cache_ctrl"
 REASON_KEY = "l2_cache_policy_reason"
 # Ordinals of the C++ enums L2Route and L2AccessClass.
 ROUTE = {"gm_to_ub": 1, "gm_to_l1": 2, "ub_to_gm": 3, "l0c_to_gm": 4}
-CLS = {"explicit": 0, "unknown": 1, "streaming": 2, "shared": 3, "reuse": 4, "write_once": 5, "write_then_read": 6}
+CLS = {"explicit": 0, "unknown": 1, "streaming": 2, "reuse": 3, "write_once": 4}
 # A 256-byte L2 makes whole-kernel cache-pressure cases cheap to construct.
 SMALL_L2 = 256
-EXPERIMENTAL = "tl.auto_l2_cache_experimental"
 VERBOSE = "tl.auto_l2_cache_verbose"
 
 
@@ -40,8 +39,8 @@ def _reasons(ir):
     return [str(call.annotations[REASON_KEY]) for call in _copy_calls(ir)]
 
 
-def _decide(cls, *, route="gm_to_ub", is_load=True, total_bytes=1 << 20, experimental=False):
-    return transform.L2DecideCachePolicyMode(ROUTE[route], is_load, CLS[cls], total_bytes, SMALL_L2, experimental)
+def _decide(cls, *, route="gm_to_ub", is_load=True, total_bytes=1 << 20):
+    return transform.L2DecideCachePolicyMode(ROUTE[route], is_load, CLS[cls], total_bytes, SMALL_L2)
 
 
 def _block(var, num_blocks):
@@ -96,26 +95,21 @@ def _stream_with_reuse(*, shared=False, conditional=False):
 
 
 @pytest.mark.parametrize(
-    "cls,is_load,total_bytes,experimental,expected",
+    "cls,is_load,total_bytes,expected",
     [
-        ("explicit", True, 1 << 20, False, -1),
-        ("unknown", True, 1 << 20, False, -1),
-        ("streaming", True, 256, False, 4),
-        ("streaming", True, 255, False, -1),
-        ("streaming", True, -1, False, -1),
-        ("streaming", False, 1 << 20, False, -1),
-        ("shared", True, 1 << 20, False, -1),
-        ("shared", True, 1 << 20, True, 1),
-        ("shared", False, 1 << 20, True, -1),
-        ("reuse", True, 1 << 20, True, -1),
-        ("write_once", False, 1 << 20, True, -1),
-        ("write_then_read", False, 1 << 20, False, -1),
-        ("write_then_read", False, 1 << 20, True, 1),
-        ("write_then_read", True, 1 << 20, True, -1),
+        ("explicit", True, 1 << 20, -1),
+        ("unknown", True, 1 << 20, -1),
+        ("streaming", True, 256, 4),
+        ("streaming", True, 255, -1),
+        ("streaming", True, -1, -1),
+        ("streaming", False, 1 << 20, -1),
+        ("reuse", True, 1 << 20, -1),
+        ("write_once", False, 1 << 20, -1),
+        ("write_once", True, 1 << 20, -1),
     ],
 )
-def test_policy_decision_table(cls, is_load, total_bytes, experimental, expected):
-    assert _decide(cls, is_load=is_load, total_bytes=total_bytes, experimental=experimental) == expected
+def test_policy_decision_table(cls, is_load, total_bytes, expected):
+    assert _decide(cls, is_load=is_load, total_bytes=total_bytes) == expected
 
 
 @pytest.mark.parametrize("route", ["gm_to_ub", "gm_to_l1"])
@@ -124,19 +118,19 @@ def test_policy_bypasses_streaming_loads_on_both_load_routes(route):
 
 
 @pytest.mark.parametrize("route", ["ub_to_gm", "l0c_to_gm"])
-def test_policy_experimental_store_rule_applies_to_both_store_routes(route):
-    assert _decide("write_then_read", route=route, is_load=False, experimental=True) == 1
+def test_policy_keeps_both_store_routes_at_their_default(route):
+    assert _decide("write_once", route=route, is_load=False) == -1
 
 
 def test_policy_unsupported_route_falls_back_without_raising():
-    assert transform.L2DecideCachePolicyMode(0, True, CLS["streaming"], 1 << 20, SMALL_L2, False) == -1
+    assert transform.L2DecideCachePolicyMode(0, True, CLS["streaming"], 1 << 20, SMALL_L2) == -1
 
 
 def test_policy_reason_names_class_footprint_and_mode():
-    reason = transform.L2DecideCachePolicyReason(ROUTE["gm_to_ub"], True, CLS["streaming"], 4096, SMALL_L2, False)
+    reason = transform.L2DecideCachePolicyReason(ROUTE["gm_to_ub"], True, CLS["streaming"], 4096, SMALL_L2)
     assert "bypass" in reason
     assert "class=streaming" in reason and "total_bytes>=4096" in reason and "mode=4" in reason
-    reason = transform.L2DecideCachePolicyReason(ROUTE["gm_to_ub"], True, CLS["streaming"], -1, SMALL_L2, False)
+    reason = transform.L2DecideCachePolicyReason(ROUTE["gm_to_ub"], True, CLS["streaming"], -1, SMALL_L2)
     assert "total_bytes>=unknown" in reason and "mode=default" in reason
 
 
@@ -394,9 +388,10 @@ def test_store_then_load_is_not_read_reuse():
     assert _modes(after) == [None, 4, None]
 
 
-def test_shared_reuse_is_not_multiplied_by_the_block_count():
-    # Only one 496-byte copy of the shared working set is guaranteed to exist.
-    # 128 + 496 is well below the 4096-byte capacity.
+def test_block_invariant_reuse_creates_no_cache_pressure():
+    # Every block reads the same tile, so the reread is unknown rather than a
+    # reused working set: it adds nothing to the pressure of the 128-byte
+    # stream, which stays below the 4096-byte capacity.
     assert _modes(_run(_stream_with_reuse(shared=True), **{"tl.l2_cache_size_bytes": 4096})) == [None, None]
 
 
@@ -497,8 +492,12 @@ def test_user_hint_is_left_alone():
     tvm.ir.assert_structural_equal(_run(before), before)
 
 
-def test_experimental_mode_keeps_shared_loads_and_read_back_stores_in_l2():
-    assert _modes(_run(_streaming_load(index=lambda bx, step: 0), **{EXPERIMENTAL: True})) == [1]
+def test_shared_loads_and_read_back_stores_keep_the_default():
+    # Two blocks may transfer the same bytes, so no reuse interval can be
+    # proven: the load stays unknown and keeps its path default.
+    after = _run(_streaming_load(index=lambda bx, step: 0), **{VERBOSE: True})
+    assert _modes(after) == [None]
+    assert "blocks may transfer the same bytes" in _reasons(after)[0]
     c = tirx.decl_buffer((8 * 64,), "float32", name="C")
     ub = tirx.decl_buffer((64,), "float32", name="ub", scope="shared.dyn")
     bx = tirx.Var("bx", "int32")
@@ -506,8 +505,29 @@ def test_experimental_mode_keeps_shared_loads_and_read_back_stores_in_l2():
     read_back = tirx.Evaluate(c[0])
     body = tirx.AttrStmt(_block(bx, 8), "thread_extent", 8, tirx.SeqStmt([store, read_back]))
     before = kernel(body, buffers=[ub], params=[c])
-    assert _modes(_run(before)) == [None]
-    assert _modes(_run(before, **{EXPERIMENTAL: True})) == [1]
+    after = _run(before, **{VERBOSE: True})
+    assert _modes(after) == [None]
+    assert "write-once store" in _reasons(after)[0]
+
+
+def test_lowered_dma_operands_keep_the_path_defaults():
+    # Nothing is annotated, so lowering must emit the path default of each
+    # route at the operand position the AscendC codegen prints.
+    a = tirx.decl_buffer((8 * 64,), "float32", name="A")
+    c = tirx.decl_buffer((8 * 64,), "float32", name="C")
+    ub = tirx.decl_buffer((64,), "float32", name="ub", scope="shared.dyn")
+    bx = tirx.Var("bx", "int32")
+    load = copy(a, ub, src_indices=[bx * 64], src_shape=[64])
+    store = copy(ub, c, dst_indices=[bx * 64], dst_shape=[64])
+    body = tirx.AttrStmt(_block(bx, 8), "thread_extent", 8, tirx.SeqStmt([load, store]))
+    after = _run(kernel(body, buffers=[ub], params=[a, c]), **{"tl.l2_cache_size_bytes": 1 << 20})
+    assert _modes(after) == [None, None]
+    with tvm.target.Target("ascend"):
+        lowered = tl_transform.LowerAccessPtr()(transform.AscendLowerTileOp()(after))
+    (gm_to_ub,) = calls(lowered, "tl.ascend_copy_gm_to_ubuf")
+    (ub_to_gm,) = calls(lowered, "tl.ascend_copy_ubuf_to_gm")
+    assert int(gm_to_ub.args[8]) == 0
+    assert int(ub_to_gm.args[5]) == 4
 
 
 def test_verbose_mode_records_the_reason():

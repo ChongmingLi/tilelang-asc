@@ -69,7 +69,6 @@ lowering 之后的 IR，检查三件事：
 | `stream_small` | 总量 256 KiB，低于旁路阈值 | 全部保持默认 | 否 |
 | `reuse_loop` | 每个 block 反复读同一个工作集 | 保持默认 | 否 |
 | `shared_blocks` | 所有 block 读同一个 tile | 保持默认 | 否 |
-| `shared_experimental` | 同上，开启实验模式 | 1 | 否 |
 | `conditional` | 拷贝位于运行时 `if` 内 | 保持默认 | 否 |
 | `local_var` | 下标来自标量变量 | 读 4；写保持默认 | 是 |
 | `explicit_user` | 用户给第一个输入指定 1 | 第一个读保持 1，第二个读 4 | 是 |
@@ -148,4 +147,11 @@ verbose 模式会写入判断原因；pass 连续运行两次的结果相同。
 - 性能数据是事件计时，不是 msprof 的 kernel 纯耗时；
 - 运行时这台机器被多个任务共用，部分 NPU 处于告警状态，数据只代表当时的情况；
 - 每个配置只取了 10 次重复的中位数，没有做多次采样；
-- 设备正确性只覆盖 4 个用例，完整的三变体逐位对比在 `l2_cache_pass_exp` 的 S4 阶段。
+- 设备正确性只覆盖 4 个用例，完整的两种变体逐位对比在 `l2_cache_pass_exp` 的 S4 阶段。
+
+## 7. 补充算子实验（2026-12-09）
+
+ops/ 子目录补充了一组真实算子实验（融合 Add+RMSNorm、Softmax / Scale-Mask-Softmax、LayerNorm、
+Transpose 与连续对照，共 21 个用例），用来验证 Pass 在同一 kernel 内不同 GM 访问站点上的差异化决策。
+实验脚本见 [ops/README.md](ops/README.md)，完整报告见 [ops/REPORT.md](ops/REPORT.md)，
+原始数据在仓库根目录的 `auto_l2_cache_ops_out/`。

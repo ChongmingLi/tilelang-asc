@@ -105,21 +105,16 @@ const char *L2AccessClassName(L2AccessClass cls) {
     return "unknown";
   case L2AccessClass::kStreaming:
     return "streaming";
-  case L2AccessClass::kSharedAcrossBlocks:
-    return "shared_across_blocks";
   case L2AccessClass::kReusePossible:
     return "reuse_possible";
   case L2AccessClass::kWriteOnce:
     return "write_once";
-  case L2AccessClass::kWriteThenRead:
-    return "write_then_read";
   }
   return "unknown";
 }
 
 L2Decision DecideL2CachePolicy(const L2PolicyInput &input,
-                               const L2HwProfile &profile,
-                               bool experimental) {
+                               const L2HwProfile &profile) {
   L2Decision decision;
   switch (input.cls) {
   case L2AccessClass::kExplicit:
@@ -150,16 +145,6 @@ L2Decision DecideL2CachePolicy(const L2PolicyInput &input,
       }
     }
     break;
-  case L2AccessClass::kSharedAcrossBlocks:
-    // Experimental: keep bytes several blocks read in L2 for longer. The rule
-    // has no performance data yet.
-    if (experimental && input.is_load) {
-      decision.mode = kL2NormalLastVictim;
-      decision.reason = "shared across blocks (experimental)";
-    } else {
-      decision.reason = "shared across blocks";
-    }
-    break;
   case L2AccessClass::kReusePossible:
     if (input.reuse_proven && input.is_load && input.total_bytes >= 0 &&
         input.reuse_pressure_bytes >= profile.MinBypassBytes()) {
@@ -174,16 +159,6 @@ L2Decision DecideL2CachePolicy(const L2PolicyInput &input,
     break;
   case L2AccessClass::kWriteOnce:
     decision.reason = "write-once store keeps the path default";
-    break;
-  case L2AccessClass::kWriteThenRead:
-    // Experimental: keep a store that is read back in L2. The rule has no
-    // performance data yet.
-    if (experimental && !input.is_load) {
-      decision.mode = kL2NormalLastVictim;
-      decision.reason = "write then read (experimental)";
-    } else {
-      decision.reason = "write then read";
-    }
     break;
   }
 

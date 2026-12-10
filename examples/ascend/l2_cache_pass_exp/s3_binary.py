@@ -55,7 +55,7 @@ def run_case(rec: C.Recorder, case, out_dir: Path, table: dict) -> None:
         row[variant] = {"sha256": binary["sha256"], "bytes": binary["bytes"], "source_sha256": _sha(source)}
     rec.extra["cases"] = table
 
-    for variant in ("on", "exp"):
+    for variant in ("on",):
         same_source = row[variant]["source_sha256"] == row["off"]["source_sha256"]
         same_binary = binaries[variant] == binaries["off"]
         if same_source:

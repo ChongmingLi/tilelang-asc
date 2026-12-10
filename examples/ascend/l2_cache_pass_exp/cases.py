@@ -66,12 +66,6 @@ class Case:
     tolerance: tuple[float, float] = (0.0, 0.0)
     device: bool = True
 
-    def __post_init__(self) -> None:
-        # Unless a case says otherwise, the experimental variant behaves like
-        # the default one.
-        for table in (self.sites, self.reasons, self.lowered, self.source_changed):
-            if "on" in table:
-                table.setdefault("exp", table["on"])
 
     def expect_sites(self, variant: str) -> list[dict] | None:
         return self.sites.get(variant)
@@ -411,12 +405,12 @@ CASES: dict[str, Case] = {
     ),
     "shared_across_blocks": Case(
         name="shared_across_blocks",
-        note="every block reads the same tile: default keeps it, experimental pins it in L2",
+        note="every block reads the same tile: unknown, so the path default is kept",
         build=shared_across_blocks,
-        sites={"on": [S()], "exp": [S(auto=1)]},
-        reasons={"on": ["shared across blocks"], "exp": ["shared across blocks (experimental)"]},
-        lowered={"on": {GM2UB: [0]}, "exp": {GM2UB: [1]}},
-        source_changed={"on": False, "exp": True},
+        sites={"on": [S()]},
+        reasons={"on": ["blocks may transfer the same bytes"]},
+        lowered={"on": {GM2UB: [0]}},
+        source_changed={"on": False},
         inputs=["X"],
     ),
     "reuse_within_block": Case(
@@ -473,12 +467,12 @@ CASES: dict[str, Case] = {
     ),
     "store_then_read": Case(
         name="store_then_read",
-        note="OUT is read back after the store: default keeps the store, experimental pins it",
+        note="OUT is read back after the store: every store keeps its path default",
         build=lambda: copy_out(read_back=True),
-        sites={"on": [S(auto=4), S()], "exp": [S(auto=4), S(auto=1)]},
-        reasons={"on": ["bypasses L2", "write then read"], "exp": ["bypasses L2", "write then read (experimental)"]},
-        lowered={"on": {GM2UB: [4], UB2GM: [4]}, "exp": {GM2UB: [4], UB2GM: [1]}},
-        source_changed={"on": True, "exp": True},
+        sites={"on": [S(auto=4), S()]},
+        reasons={"on": ["bypasses L2", "write-once store"]},
+        lowered={"on": {GM2UB: [4], UB2GM: [4]}},
+        source_changed={"on": True},
         inputs=["X"],
         outputs=["OUT"],
         reference=_same_as_input,
@@ -546,15 +540,12 @@ CASES: dict[str, Case] = {
     ),
     "block_private_gemm": Case(
         name="block_private_gemm",
-        note="GM->L1: private X bypasses, shared W is pinned only experimentally; L0C->GM store keeps its default",
+        note="GM->L1: private X bypasses, W read by every block is unknown; L0C->GM store keeps its default",
         build=block_private_gemm,
-        sites={"on": [S(auto=4), S(), S()], "exp": [S(auto=4), S(auto=1), S()]},
-        reasons={
-            "on": ["bypasses L2", "shared across blocks", "write-once store"],
-            "exp": ["bypasses L2", "shared across blocks (experimental)", "write-once store"],
-        },
-        lowered={"on": {GM2L1: [0, 4], L0C2GM: [0]}, "exp": {GM2L1: [1, 4], L0C2GM: [0]}},
-        source_changed={"on": True, "exp": True},
+        sites={"on": [S(auto=4), S(), S()]},
+        reasons={"on": ["bypasses L2", "blocks may transfer the same bytes", "write-once store"]},
+        lowered={"on": {GM2L1: [0, 4], L0C2GM: [0]}},
+        source_changed={"on": True},
         inputs=["X", "W"],
         outputs=["C"],
         reference=_gemm_reference,

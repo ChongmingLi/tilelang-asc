@@ -154,30 +154,23 @@ bool IsScalarBuffer(const Buffer &buffer) {
 
 constexpr unsigned kProverRLimit = 50000;
 constexpr size_t kMaxProofQueries = 512;
-constexpr size_t kMaxNestedProofs = 4;
 
 /*! \brief Deterministic per-function bound on pairwise proof work. */
 struct ProofBudget {
   size_t queries = 0;
-  size_t active = 0;
   bool exhausted = false;
 };
 
+/*! \brief One proof attempt. No proof calls another, so a single query
+ *         counter bounds the work of a function. */
 struct ProofQuery {
   explicit ProofQuery(ProofBudget *budget) : budget(budget) {
-    if (budget->queries >= kMaxProofQueries ||
-        budget->active >= kMaxNestedProofs) {
+    if (budget->queries >= kMaxProofQueries) {
       budget->exhausted = true;
       return;
     }
     ++budget->queries;
-    ++budget->active;
     entered = true;
-  }
-  ~ProofQuery() {
-    if (entered) {
-      --budget->active;
-    }
   }
 
   ProofBudget *budget;
@@ -1248,27 +1241,24 @@ void Classify(L2AccessAnalysis *analysis) {
         site.note = "disjointness proof budget exhausted";
         continue;
       }
+      // Only reuse that stays inside one block can still become a proven
+      // read-read pair. When two blocks may transfer the same bytes the site
+      // is unknown: it keeps the path default and adds no cache pressure.
       site.cls = site.block_private ? L2AccessClass::kReusePossible
-                                    : L2AccessClass::kSharedAcrossBlocks;
+                                    : L2AccessClass::kUnknown;
       site.note = site.block_private
                       ? "iterations of one block may transfer the same bytes"
                       : "blocks may transfer the same bytes";
       continue;
     }
-    const bool unmodeled =
-        analysis->unmodeled_storages.count(site.storage) > 0;
-    bool any_other = false;
-    for (size_t j = 0; j < sites.size(); ++j) {
-      any_other = any_other ||
-                  (!sites[j].call.same_as(site.call) &&
-                   sites[j].storage.same_as(site.storage));
-    }
     if (!site.is_load) {
-      site.cls = (any_other || unmodeled) ? L2AccessClass::kWriteThenRead
-                                          : L2AccessClass::kWriteOnce;
+      // Every GM store keeps its path default. Phase 2 still compares each
+      // streaming load against this site, so a store that another site may
+      // read back never lets a load claim a one-pass stream it cannot prove.
+      site.cls = L2AccessClass::kWriteOnce;
       continue;
     }
-    if (unmodeled) {
+    if (analysis->unmodeled_storages.count(site.storage) > 0) {
       site.note = "storage is also accessed outside DMA copies";
       continue;
     }
@@ -1371,8 +1361,7 @@ void Classify(L2AccessAnalysis *analysis) {
           analysis->kernel_streaming_bytes, site.total_bytes);
       continue;
     }
-    if (site.cls != L2AccessClass::kReusePossible &&
-        site.cls != L2AccessClass::kSharedAcrossBlocks) {
+    if (site.cls != L2AccessClass::kReusePossible) {
       continue;
     }
     const int64_t working_set = ReusedWorkingSetLowerBound(site);

@@ -18,8 +18,6 @@ static constexpr const char *kEnableAutoSchedule = "tl.enable_auto_schedule";
 // registered in builtin.cc because PassContext rejects unregistered names.
 static constexpr const char *kEnableAutoL2Cache = "tl.enable_auto_l2_cache";
 static constexpr const char *kAutoL2CacheVerbose = "tl.auto_l2_cache_verbose";
-static constexpr const char *kAutoL2CacheExperimental =
-    "tl.auto_l2_cache_experimental";
 static constexpr const char *kL2CacheSizeBytes = "tl.l2_cache_size_bytes";
 
 /*!

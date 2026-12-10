@@ -1,8 +1,8 @@
 """S2: static chain from T.copy to the AscendC source (no bisheng, no NPU).
 
-For every case in cases.py this stage lowers three variants (pass off, on,
-on + experimental) through the real tilelang pipeline and follows the L2
-operand through three layers:
+For every case in cases.py this stage lowers two variants (pass off and on)
+through the real tilelang pipeline and follows the L2 operand through three
+layers:
 
 1. semantic IR      the l2_cache_ctrl the pass wrote on each tl.tileop.ascend_copy,
                     read from a pass-off / pass-on pair of IRs taken at the same
@@ -66,7 +66,7 @@ def run_case(rec: C.Recorder, case, out_dir: Path, arch_gate: bool, records: dic
     records[name] = record
     C.write_text(out_dir / "ir" / name / "after_pass_on.ir", str(on_snapshot))
 
-    for variant in ("on", "exp"):
+    for variant in ("on",):
         snapshot = traces[variant]["snapshots"].get(C.PASS_NAME)
         sites = C.semantic_sites(snapshot)
         actual = C.diff_sites(sites_off, sites)

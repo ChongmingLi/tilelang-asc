@@ -3,9 +3,9 @@
 Three measurements, each compiling several variants of one kernel and timing
 them in an interleaved order so that machine drift affects every variant alike:
 
-A/B         a 256 MiB-per-tensor vector add. ``off`` (path default), ``on``
-            (the pass), ``exp`` (experimental) are compared with kernels that
-            carry the same mode as a user hint (``manual_0``, ``manual_4``).
+A/B         a 256 MiB-per-tensor vector add. ``off`` (path default) and
+            ``on`` (the pass) are compared with kernels that carry the same
+            mode as a user hint (``manual_0``, ``manual_4``).
             Cold timing: the L2 is flushed before every repetition.
 threshold   1 to 128 MiB per input tensor, modes 0 and 4 and the pass.
             Cold timing, and warm timing: a mode-0 reader loads the inputs
@@ -14,7 +14,7 @@ threshold   1 to 128 MiB per input tensor, modes 0 and 4 and the pass.
 mixed       a 112 MiB working set is read before and after a 16 MiB stream;
             bypassing the stream should reduce pollution of the reused set.
 operators   the repository's vecadd, rmsnorm and GEMM examples, pass off /
-            on / experimental.
+            on.
 flashmla    opt-in real prefill kernel: small bitwise correctness and a large
             off/on comparison when the pass changes a DMA operand.
 
@@ -154,7 +154,6 @@ def group_ab(rec: C.Recorder, args, torch) -> None:
     specs = {
         "off": ({}, lambda: vecadd_stream(n)),
         "on": ({C.ENABLE: True}, lambda: vecadd_stream(n)),
-        "exp": ({C.ENABLE: True, C.EXPERIMENTAL: True}, lambda: vecadd_stream(n)),
         "manual_0": ({}, lambda: vecadd_stream(n, ctrl_load=0)),
         "manual_4": ({}, lambda: vecadd_stream(n, ctrl_load=4)),
     }
@@ -195,7 +194,7 @@ def group_ab(rec: C.Recorder, args, torch) -> None:
             )
         else:
             rec.check(f"{label}: the pass matches manual mode 4", True, note=f"{row['on_vs_manual_4_pct']:+.1f}%")
-    for name in ("manual_4", "exp"):
+    for name in ("manual_4",):
         if name in medians and "off" in medians:
             row[f"{name}_vs_off_pct"] = ratio(medians[name], medians["off"])
     rec.extra["ab"].update(row)
@@ -255,7 +254,6 @@ def group_mixed(rec: C.Recorder, args, torch) -> None:
     specs = {
         "off": ({}, lambda: mixed_reuse_stream(reuse_mib, stream_mib)),
         "on": ({C.ENABLE: True}, lambda: mixed_reuse_stream(reuse_mib, stream_mib)),
-        "exp": ({C.ENABLE: True, C.EXPERIMENTAL: True}, lambda: mixed_reuse_stream(reuse_mib, stream_mib)),
         "manual_4": ({}, lambda: mixed_reuse_stream(reuse_mib, stream_mib, ctrl_reuse=0, ctrl_stream=4)),
         "manual_protect": ({}, lambda: mixed_reuse_stream(reuse_mib, stream_mib, ctrl_reuse=1, ctrl_stream=4)),
     }
@@ -268,10 +266,9 @@ def group_mixed(rec: C.Recorder, args, torch) -> None:
         return
     operands = {name: _operands(kernel) for name, kernel in kernels.items()}
     rec.check(f"{label}: pass bypasses the stream and protects proven reuse", operands["on"] == operands["manual_protect"], operands["manual_protect"], operands["on"])
-    rec.check(f"{label}: experimental policy protects reuse", operands["exp"] == operands["manual_protect"], operands["manual_protect"], operands["exp"])
     medians = Sampler(args).run(rec, label, {name: (lambda kernel=kernel: kernel(a, b)) for name, kernel in kernels.items()})
     row = {"reuse_mib": reuse_mib, "stream_mib": stream_mib, "operands": operands, "cold_ms": medians}
-    for variant in ("on", "exp", "manual_protect"):
+    for variant in ("on", "manual_protect"):
         if variant in medians and "off" in medians:
             row[f"{variant}_vs_off_pct"] = ratio(medians[variant], medians["off"])
     rec.extra["mixed"] = row
@@ -313,7 +310,7 @@ def group_operators(rec: C.Recorder, args, torch) -> None:
             2 * 2048**3 * 2 + 2048**2 * 4,
         ),
     ]
-    configs = {"off": {}, "on": {C.ENABLE: True}, "exp": {C.ENABLE: True, C.EXPERIMENTAL: True}}
+    configs = {"off": {}, "on": {C.ENABLE: True}}
     for name, func, out_idx, inputs, nbytes in operators:
         try:
             kernels = {
@@ -325,15 +322,15 @@ def group_operators(rec: C.Recorder, args, torch) -> None:
             rec.error(f"operators {name}: compile or run", C.describe_exception(err, 900))
             continue
         base = results["off"] if isinstance(results["off"], (tuple, list)) else [results["off"]]
-        for variant in ("on", "exp"):
+        for variant in ("on",):
             got = results[variant] if isinstance(results[variant], (tuple, list)) else [results[variant]]
             same = len(got) == len(base) and all(torch.equal(x, y) for x, y in zip(got, base))
             different = "different" if not same else "identical"
             rec.check(f"operators {name}: outputs are bitwise identical to pass-off [{variant}]", same, "bitwise identical", different)
         operands = {variant: _operands(kernel) for variant, kernel in kernels.items()}
-        changed = {variant: operands[variant] != operands["off"] for variant in ("on", "exp")}
+        changed = {variant: operands[variant] != operands["off"] for variant in ("on",)}
         row = {"operands": operands, "source_changed": changed, "bytes": nbytes}
-        if changed["on"] or changed["exp"]:
+        if changed["on"]:
             fns = {variant: (lambda kernel=kernel: kernel(*inputs)) for variant, kernel in kernels.items()}
             medians = Sampler(args).run(rec, f"operators {name}", fns)
             row["cold_ms"] = medians
@@ -345,8 +342,6 @@ def group_operators(rec: C.Recorder, args, torch) -> None:
                     f">= -{args.tol:.0%}",
                     f"{row['on_vs_off_pct']:+.1f}%",
                 )
-            if "exp" in medians and "off" in medians:
-                row["exp_vs_off_pct"] = ratio(medians["exp"], medians["off"])
         else:
             rec.skip(f"operators {name}: timing", "the pass changed no operand, so all variants run the same code")
         rows.append(row)

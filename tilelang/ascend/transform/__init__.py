@@ -302,9 +302,11 @@ def AutoL2Cache(arch: str):
     Runs right after :func:`AscendInsertOOBPadding`. Each GM access site whose
     reuse the pass can prove is classified, and a copy that carries no
     ``l2_cache_ctrl`` receives the verdict in that annotation, which copy
-    lowering already reads. Only a proven one-pass GM load changes the
-    generated code (``NOTALLOC_KEEP`` once its footprint reaches the bypass
-    threshold); every other verdict keeps the path default.
+    lowering already reads. A proven one-pass GM load changes the generated
+    code (``NOTALLOC_KEEP`` once the kernel cache pressure reaches the L2
+    capacity), and so does a load with a proven read-read reuse under
+    streaming pressure (``NORMAL_LAST_VICTIM``); every other verdict keeps the
+    path default.
 
     The pass itself always runs. The pipeline inserts it only when
     ``PassConfigKey.TL_ENABLE_AUTO_L2_CACHE`` is set, and an arch without a
@@ -326,29 +328,28 @@ def AutoL2Cache(arch: str):
 
 
 def L2DecideCachePolicyMode(
-    route: int, is_load: bool, access_class: int, total_bytes: int, l2_capacity_bytes: int, experimental: bool
+    route: int, is_load: bool, access_class: int, total_bytes: int, l2_capacity_bytes: int
 ):
     """Cache mode the AutoL2Cache policy selects for one access summary, or -1
     when it records none. Exposes the policy without IR for tests and probes.
 
     ``route`` and ``access_class`` are the ordinal values of the C++ enums
     ``L2Route`` (none, GM->UB, GM->L1, UB->GM, L0C->GM) and ``L2AccessClass``
-    (explicit, unknown, streaming, shared across blocks, reuse possible, write
-    once, write then read). ``total_bytes`` is a lower bound, -1 when unknown.
-    The legal modes are those of dav-3510.
+    (explicit, unknown, streaming, reuse possible, write once). ``total_bytes``
+    is a lower bound, -1 when unknown. The legal modes are those of dav-3510.
     """
     return _ffi_api.L2DecideCachePolicyMode(
-        route, is_load, access_class, total_bytes, l2_capacity_bytes, experimental
+        route, is_load, access_class, total_bytes, l2_capacity_bytes
     )  # type: ignore
 
 
 def L2DecideCachePolicyReason(
-    route: int, is_load: bool, access_class: int, total_bytes: int, l2_capacity_bytes: int, experimental: bool
+    route: int, is_load: bool, access_class: int, total_bytes: int, l2_capacity_bytes: int
 ):
     """Reason the AutoL2Cache policy attaches to a verdict; see
     :func:`L2DecideCachePolicyMode` for the arguments."""
     return _ffi_api.L2DecideCachePolicyReason(
-        route, is_load, access_class, total_bytes, l2_capacity_bytes, experimental
+        route, is_load, access_class, total_bytes, l2_capacity_bytes
     )  # type: ignore
 
 def MarkScalarDcacheBypass():
