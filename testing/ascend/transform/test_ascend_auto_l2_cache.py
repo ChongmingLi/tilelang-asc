@@ -13,7 +13,7 @@ USER_KEY = "l2_cache_ctrl"
 REASON_KEY = "l2_cache_policy_reason"
 # Ordinals of the C++ enums L2Route and L2AccessClass.
 ROUTE = {"gm_to_ub": 1, "gm_to_l1": 2, "ub_to_gm": 3, "l0c_to_gm": 4}
-CLS = {"explicit": 0, "unknown": 1, "streaming": 2, "reuse": 3, "write_once": 4}
+CLS = {"explicit": 0, "unknown": 1, "streaming": 2, "reuse": 3, "store_default": 4}
 # A 256-byte L2 makes whole-kernel cache-pressure cases cheap to construct.
 SMALL_L2 = 256
 VERBOSE = "tl.auto_l2_cache_verbose"
@@ -104,8 +104,8 @@ def _stream_with_reuse(*, shared=False, conditional=False):
         ("streaming", True, -1, -1),
         ("streaming", False, 1 << 20, -1),
         ("reuse", True, 1 << 20, -1),
-        ("write_once", False, 1 << 20, -1),
-        ("write_once", True, 1 << 20, -1),
+        ("store_default", False, 1 << 20, -1),
+        ("store_default", True, 1 << 20, -1),
     ],
 )
 def test_policy_decision_table(cls, is_load, total_bytes, expected):
@@ -119,7 +119,7 @@ def test_policy_bypasses_streaming_loads_on_both_load_routes(route):
 
 @pytest.mark.parametrize("route", ["ub_to_gm", "l0c_to_gm"])
 def test_policy_keeps_both_store_routes_at_their_default(route):
-    assert _decide("write_once", route=route, is_load=False) == -1
+    assert _decide("store_default", route=route, is_load=False) == -1
 
 
 def test_policy_unsupported_route_falls_back_without_raising():
@@ -507,7 +507,7 @@ def test_shared_loads_and_read_back_stores_keep_the_default():
     before = kernel(body, buffers=[ub], params=[c])
     after = _run(before, **{VERBOSE: True})
     assert _modes(after) == [None]
-    assert "write-once store" in _reasons(after)[0]
+    assert "store keeps the path default" in _reasons(after)[0]
 
 
 def test_lowered_dma_operands_keep_the_path_defaults():

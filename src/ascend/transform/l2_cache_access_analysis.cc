@@ -1255,7 +1255,7 @@ void Classify(L2AccessAnalysis *analysis) {
       // Every GM store keeps its path default. Phase 2 still compares each
       // streaming load against this site, so a store that another site may
       // read back never lets a load claim a one-pass stream it cannot prove.
-      site.cls = L2AccessClass::kWriteOnce;
+      site.cls = L2AccessClass::kStoreDefault;
       continue;
     }
     if (analysis->unmodeled_storages.count(site.storage) > 0) {

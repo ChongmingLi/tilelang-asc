@@ -335,7 +335,7 @@ def L2DecideCachePolicyMode(
 
     ``route`` and ``access_class`` are the ordinal values of the C++ enums
     ``L2Route`` (none, GM->UB, GM->L1, UB->GM, L0C->GM) and ``L2AccessClass``
-    (explicit, unknown, streaming, reuse possible, write once). ``total_bytes``
+    (explicit, unknown, streaming, reuse possible, store default). ``total_bytes``
     is a lower bound, -1 when unknown. The legal modes are those of dav-3510.
     """
     return _ffi_api.L2DecideCachePolicyMode(

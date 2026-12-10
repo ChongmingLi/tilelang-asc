@@ -235,15 +235,15 @@ ELF 保存在 `<out>/bin/<用例>.<变体>.aibin`，需要在指令层面确认�
 | `scalar_index_inlined` | 下标来自值已知的标量单元 | 4 | bypasses L2 |
 | `scalar_index_loop_carried` | 包住拷贝的循环改写了下标单元 | 无 | unresolved state |
 | `conditional_copy` | 拷贝位于运行时 `if` 内 | 无 | unknown footprint |
-| `copy_out` | 流式读 + 只写一次的 store | 读 4，写 无 | bypasses L2、write-once store |
-| `store_then_read` | store 之后再把输出读回来 | 读 4，写 无 | bypasses L2、write-once store |
+| `copy_out` | 流式读 + 只写一次的 store | 读 4，写 无 | bypasses L2、store keeps the path default |
+| `store_then_read` | store 之后再把输出读回来 | 读 4，写 无 | bypasses L2、store keeps the path default |
 | `user_hint_wins` | 用户指定 `l2_cache_ctrl=2` | 保留用户的 2 | explicit |
 | `two_disjoint_loads` | 两条语句读不相交的区间 | 4、4 | bypasses L2 |
 | `same_bytes_twice` | 两条语句读同一区间 | 无、无 | another site may touch the same bytes |
 | `while_copy` | 拷贝位于 `while` 循环内 | 无 | inside a while loop |
 | `opaque_index` | 下标依赖从 GM 读入的值 | 无 | unresolved state |
 | `symbolic_trips` | 循环次数是 kernel 参数 | 无 | unknown footprint |
-| `block_private_gemm` | GM→L1：X 为各 block 私有，W 被所有 block 读取；L0C→GM store | X 4，W 无，C 无 | bypasses L2、blocks may transfer the same bytes、write-once store |
+| `block_private_gemm` | GM→L1：X 为各 block 私有，W 被所有 block 读取；L0C→GM store | X 4，W 无，C 无 | bypasses L2、blocks may transfer the same bytes、store keeps the path default |
 
 对应降低后的操作数（`on`）：`stream_load` 等向量用例为 `gm2ub=[4]`；`copy_out` 为
 `gm2ub=[4]`、`ub2gm=[4]`；`block_private_gemm` 为 `gm2l1=[0, 4]`、`l0c2gm=[0]`。

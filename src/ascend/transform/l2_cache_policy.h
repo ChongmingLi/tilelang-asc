@@ -35,7 +35,7 @@ enum class L2AccessClass {
   kUnknown,       /*!< index, footprint or reuse cannot be analyzed */
   kStreaming,     /*!< each byte is transferred exactly once per launch */
   kReusePossible, /*!< one block may transfer the same bytes twice */
-  kWriteOnce,     /*!< GM store; the policy keeps the path default */
+  kStoreDefault, /*!< GM store; the policy keeps the path default */
 };
 
 /*! \brief DMA routes that cross GM. Only these have an L2 cache operand. */

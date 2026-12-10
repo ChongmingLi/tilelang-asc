@@ -107,8 +107,8 @@ const char *L2AccessClassName(L2AccessClass cls) {
     return "streaming";
   case L2AccessClass::kReusePossible:
     return "reuse_possible";
-  case L2AccessClass::kWriteOnce:
-    return "write_once";
+  case L2AccessClass::kStoreDefault:
+    return "store_default";
   }
   return "unknown";
 }
@@ -157,8 +157,8 @@ L2Decision DecideL2CachePolicy(const L2PolicyInput &input,
       decision.reason = "reuse possible";
     }
     break;
-  case L2AccessClass::kWriteOnce:
-    decision.reason = "write-once store keeps the path default";
+  case L2AccessClass::kStoreDefault:
+    decision.reason = "store keeps the path default";
     break;
   }
 

@@ -118,7 +118,7 @@ def symbolic_stream_load(blocks: int = 64, tile: int = 8192, max_iters: int = 64
 
 
 def vecadd_stream(n: int, blocks: int = 64, tile: int = 8192, ctrl_load=None, ctrl_store=None):
-    """C = A + B over one pass: two streamed loads and one write-once store."""
+    """C = A + B over one pass: two streamed loads and one store."""
     if n <= 0 or n % (blocks * tile):
         raise ValueError(f"n must be a positive multiple of {blocks * tile}")
     iters = n // (blocks * tile)
@@ -455,10 +455,10 @@ CASES: dict[str, Case] = {
     ),
     "copy_out": Case(
         name="copy_out",
-        note="streamed load bypasses; the write-once store keeps its default",
+        note="streamed load bypasses; the store keeps its path default",
         build=copy_out,
         sites={"on": [S(auto=4), S()]},
-        reasons={"on": ["bypasses L2", "write-once store"]},
+        reasons={"on": ["bypasses L2", "store keeps the path default"]},
         lowered={"on": {GM2UB: [4], UB2GM: [4]}},
         source_changed={"on": True},
         inputs=["X"],
@@ -470,7 +470,7 @@ CASES: dict[str, Case] = {
         note="OUT is read back after the store: every store keeps its path default",
         build=lambda: copy_out(read_back=True),
         sites={"on": [S(auto=4), S()]},
-        reasons={"on": ["bypasses L2", "write-once store"]},
+        reasons={"on": ["bypasses L2", "store keeps the path default"]},
         lowered={"on": {GM2UB: [4], UB2GM: [4]}},
         source_changed={"on": True},
         inputs=["X"],
@@ -543,7 +543,7 @@ CASES: dict[str, Case] = {
         note="GM->L1: private X bypasses, W read by every block is unknown; L0C->GM store keeps its default",
         build=block_private_gemm,
         sites={"on": [S(auto=4), S(), S()]},
-        reasons={"on": ["bypasses L2", "blocks may transfer the same bytes", "write-once store"]},
+        reasons={"on": ["bypasses L2", "blocks may transfer the same bytes", "store keeps the path default"]},
         lowered={"on": {GM2L1: [0, 4], L0C2GM: [0]}},
         source_changed={"on": True},
         inputs=["X", "W"],

@@ -112,7 +112,7 @@ L2Decision DecideFromIntegers(int64_t route, bool is_load, int64_t cls,
   ICHECK_LT(route, static_cast<int64_t>(L2Route::kL0CToGM) + 1)
       << "AutoL2Cache: unknown DMA route " << route;
   ICHECK_GE(cls, 0);
-  ICHECK_LT(cls, static_cast<int64_t>(L2AccessClass::kWriteOnce) + 1)
+  ICHECK_LT(cls, static_cast<int64_t>(L2AccessClass::kStoreDefault) + 1)
       << "AutoL2Cache: unknown access class " << cls;
   L2HwProfile profile = *L2HwProfile::Get("dav-3510");
   ICHECK(l2_capacity_bytes >= 0) << "AutoL2Cache: negative L2 capacity";
