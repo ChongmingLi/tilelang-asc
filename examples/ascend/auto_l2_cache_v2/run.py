@@ -230,11 +230,12 @@ def source_modes(source: str) -> dict:
 
 
 def device_binary(source: str) -> dict:
-    from tilelang.cache.ascend_binary_cache import AscendBinaryCache
+    """Compile the generated source the way the JIT adapter does and
+    fingerprint the result, so a run can be tied to its binary."""
     from tilelang.contrib import bisheng
     from tilelang.env import TILELANG_TEMPLATE_PATH
 
-    data = bytes(bisheng.compile_ascend(source, AscendBinaryCache.binary_format, ARCH, options=["-I" + TILELANG_TEMPLATE_PATH]))
+    data = bytes(bisheng.compile_ascend(source, ARCH, options=["-I" + TILELANG_TEMPLATE_PATH]))
     return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
