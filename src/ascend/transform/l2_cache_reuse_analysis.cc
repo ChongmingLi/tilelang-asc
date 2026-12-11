@@ -313,8 +313,12 @@ PairRelation ClassifyCorrespondingRegions(const AccessSite &a,
     return result;
   }
   arith::Analyzer ana;
-  ConstrSet ctx = a.ctx.RenameFrom("_l2a", a_sub).Merge(
-      b.ctx.RenameFrom("_l2b", b_sub));
+  // RenameFrom takes its substitution map by mutable reference, so both sides
+  // get a local copy the caller keeps untouched.
+  Map<Var, PrimExpr> a_rename = a_sub;
+  Map<Var, PrimExpr> b_rename = b_sub;
+  ConstrSet ctx = a.ctx.RenameFrom("_l2a", a_rename)
+                      .Merge(b.ctx.RenameFrom("_l2b", b_rename));
   ctx.Populate(ana);
 
   bool identical = true;
