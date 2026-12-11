@@ -417,6 +417,28 @@ PairRelation CompareSites(const AccessSite &a, const AccessSite &b,
 // 3. Same-site and across-block relations
 // ============================================================================
 
+/*!
+ * \brief Exact trip count of a loop with a constant extent and step.
+ *
+ * A lower bound of one proves that the loop runs, not that it runs once, so
+ * "this loop cannot repeat" needs the exact count.
+ */
+std::optional<int64_t> ExactTripCount(const PrimExpr &extent,
+                                      const Optional<PrimExpr> &step) {
+  const int64_t *size = as_const_int(extent);
+  if (size == nullptr || *size < 0) {
+    return std::nullopt;
+  }
+  int64_t stride = 1;
+  if (step.defined()) {
+    const int64_t *value = as_const_int(step.value());
+    if (value == nullptr || *value <= 0) {
+      return std::nullopt;
+    }
+    stride = *value;
+  }
+  return (*size + stride - 1) / stride;
+}
 /*! \brief Whether \p relation says the two regions share elements. */
 bool IsPositive(RegionRelation relation) {
   return relation == RegionRelation::kIdentical ||
@@ -428,6 +450,7 @@ bool IsPositive(RegionRelation relation) {
 Conclusion AnalyzeSameSite(const AccessSite &site, ProofBudget *budget) {
   Conclusion conclusion;
   conclusion.kind = ConclusionKind::kSameSite;
+  conclusion.relation = RegionRelation::kUnknown;
   if (site.in_while) {
     conclusion.detail = "inside a while loop";
     return conclusion;
@@ -452,12 +475,17 @@ Conclusion AnalyzeSameSite(const AccessSite &site, ProofBudget *budget) {
     bool runs_twice = false;
     bool trip_unknown = false;
     for (size_t i = 0; i < site.loop_extents.size(); ++i) {
-      const int64_t trips =
-          TripCountLowerBound(site.loop_extents[i], site.loop_steps[i], &ana);
-      if (trips < 0) {
-        trip_unknown = true;
-      } else if (trips >= 2) {
+      // A lower bound of two proves that the loop repeats. A lower bound of
+      // one only proves that it runs, so "at most once" needs the exact count.
+      if (TripCountLowerBound(site.loop_extents[i], site.loop_steps[i], &ana) >=
+          2) {
         runs_twice = true;
+        continue;
+      }
+      const std::optional<int64_t> exact =
+          ExactTripCount(site.loop_extents[i], site.loop_steps[i]);
+      if (!exact.has_value() || exact.value() > 1) {
+        trip_unknown = true;
       }
     }
     conclusion.relation = RegionRelation::kIdentical;
@@ -492,6 +520,7 @@ Conclusion AnalyzeSameSite(const AccessSite &site, ProofBudget *budget) {
 Conclusion AnalyzeAcrossBlocks(const AccessSite &site, ProofBudget *budget) {
   Conclusion conclusion;
   conclusion.kind = ConclusionKind::kAcrossBlock;
+  conclusion.relation = RegionRelation::kUnknown;
   if (!site.region_resolved) {
     conclusion.detail = "the region is unresolved";
     return conclusion;
@@ -511,11 +540,14 @@ Conclusion AnalyzeAcrossBlocks(const AccessSite &site, ProofBudget *budget) {
   bool several_blocks = false;
   bool extent_unknown = false;
   for (const PrimExpr &extent : site.block_extents) {
-    const int64_t blocks = LowerBound(extent, &ana);
-    if (blocks < 0) {
-      extent_unknown = true;
-    } else if (blocks >= 2) {
+    // As for loops, only an exact extent of one proves a single block.
+    if (LowerBound(extent, &ana) >= 2) {
       several_blocks = true;
+      continue;
+    }
+    const int64_t *exact = as_const_int(extent);
+    if (exact == nullptr || *exact > 1) {
+      extent_unknown = true;
     }
   }
   if (!several_blocks && !extent_unknown) {

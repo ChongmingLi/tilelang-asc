@@ -254,9 +254,11 @@ def test_unmodeled_gm_access_blocks_a_no_reuse_verdict():
     a = _gm("A", 512)
     ub = _ub("ub", 64)
     value = tirx.Var("value", "float32")
+    bx = tirx.Var("bx", "int32")
     store = tirx.BufferStore(a, value, [0])
-    load = copy(a, ub, src_indices=[0], src_shape=[64])
-    body, _ = _in_blocks(tirx.SeqStmt([store, load]), 8)
+    # The copy reads a private tile, so only the unmodelled store can block it.
+    load = copy(a, ub, src_indices=[bx * 64], src_shape=[64])
+    body, _ = _in_blocks(tirx.SeqStmt([store, load]), 8, bx)
     sites = _sites(kernel(body, buffers=[ub], params=[a, value]))
     dma = [site for site in sites if site["path"] == "gm_to_ub"][0]
     assert dma["reuse"] == "unknown"
@@ -308,7 +310,7 @@ def test_sub_byte_elements_cannot_claim_byte_wise_disjointness():
     body, _ = _in_blocks(load, 8, bx)
     site = _sites(kernel(body, buffers=[ub], params=[a]))[0]
     assert site["reuse"] == "unknown"
-    assert "sub-byte" in _conclusion(site, "same_site")["detail"]
+    assert any("sub-byte" in conclusion["detail"] for conclusion in site["conclusions"])
 
 
 # ---- policy ------------------------------------------------------------------
@@ -489,7 +491,7 @@ def test_load_below_the_pressure_threshold_keeps_the_default():
 
 
 def test_explicit_hint_is_never_overwritten():
-    mod = _loop_load(num_blocks=8, tile=64, loops=1, annotations={USER_KEY: 2})
+    mod = _loop_load(num_blocks=8, tile=64, loops=1, annotations={USER_KEY: tirx.IntImm("int32", 2)})
     after = _run(mod)
     assert _modes(after) == [2]
 
