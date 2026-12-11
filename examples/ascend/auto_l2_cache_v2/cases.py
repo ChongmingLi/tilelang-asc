@@ -72,7 +72,7 @@ def exp_b(tile: int = 8192, blocks: int = 8, iters: int = 4096):
     return main
 
 
-def vecadd(n: int, blocks: int = 8, tile: int = 8192):
+def vecadd(n: int = 1 << 28, blocks: int = 8, tile: int = 8192):
     """Streaming vector addition with a configurable core grid."""
     if n % (blocks * tile):
         raise ValueError("n must be a multiple of blocks * tile")

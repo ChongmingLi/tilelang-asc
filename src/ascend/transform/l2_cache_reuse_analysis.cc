@@ -504,6 +504,28 @@ Conclusion AnalyzeSameSite(const AccessSite &site, ProofBudget *budget) {
     }
     return conclusion;
   }
+  // A loop the region does not read repeats the very same region: two
+  // executions that differ only in that loop read the same bytes, as long as
+  // every enclosing loop runs at least once so that both executions exist.
+  bool every_loop_runs = true;
+  bool region_repeats = false;
+  for (size_t i = 0; i < site.loop_vars.size(); ++i) {
+    const int64_t trips =
+        TripCountLowerBound(site.loop_extents[i], site.loop_steps[i], &ana);
+    if (trips < 1) {
+      every_loop_runs = false;
+    }
+    if (trips >= 2 &&
+        RegionIndependentOf(site.region, {site.loop_vars[i]})) {
+      region_repeats = true;
+    }
+  }
+  if (every_loop_runs && region_repeats) {
+    conclusion.relation = RegionRelation::kIdentical;
+    conclusion.level = EvidenceLevel::kProven;
+    conclusion.detail = "a loop the region does not read repeats the same region";
+    return conclusion;
+  }
   if (ProveSelfDisjoint(site, site.loop_vars, budget)) {
     conclusion.relation = RegionRelation::kDisjoint;
     conclusion.level = EvidenceLevel::kProven;
@@ -738,7 +760,9 @@ void ComputeRetentionIntervals(
     }
     int64_t competing = 0;
     for (const AccessSite &other : sites) {
-      if (other.operation != AccessOperation::kLoad ||
+      // The site itself is the reused working set, not traffic between the
+      // two reads, so it is not counted twice.
+      if (&other == &site || other.operation != AccessOperation::kLoad ||
           other.bytes_per_exec <= 0 || !other.innermost_loop.defined() ||
           !other.innermost_loop.same_as(site.innermost_loop)) {
         continue;
