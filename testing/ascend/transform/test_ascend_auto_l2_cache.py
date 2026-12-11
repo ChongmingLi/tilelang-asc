@@ -88,7 +88,8 @@ def _block(var, num_blocks):
 
 
 def _in_blocks(body, num_blocks, var=None):
-    bx = var or tirx.Var("bx", "int32")
+    # `var or ...` would ask a TVM Expr for its truth value, which raises.
+    bx = tirx.Var("bx", "int32") if var is None else var
     return tirx.AttrStmt(_block(bx, num_blocks), "thread_extent", num_blocks, body), bx
 
 
@@ -290,8 +291,9 @@ def test_blocks_that_may_share_are_unknown():
 
 
 def test_unknown_is_never_reported_as_no_reuse():
-    # Every site that reaches an undecided scope must stay unknown.
-    mod = _loop_load(index=lambda bx, step: (bx % 2) * 64, num_blocks=8, loops=2)
+    # Every site that reaches an undecided scope must stay unknown. The loop
+    # runs once, so no same-site reuse hides the undecided block relation.
+    mod = _loop_load(index=lambda bx, step: (bx % 2) * 64, num_blocks=8, loops=1)
     for site in _sites(mod):
         if _conclusion(site, "across_block")["relation"] == "unknown":
             assert site["reuse"] == "unknown"
