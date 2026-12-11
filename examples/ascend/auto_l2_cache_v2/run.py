@@ -104,7 +104,8 @@ def reference(name: str, data: dict, meta: dict, torch):
         return data["A"] + data["B"]
     if name == "reread":
         tile, tiles, passes = meta["tile"], meta["tiles"], meta["passes"]
-        return data["X"].view(tiles, tile)[-1] * passes
+        tiles_view = data["X"].view(tiles, tile)
+        return tiles_view[0] + passes * tiles_view.double().sum(0).float()
     if name == "rmsnorm":
         from examples.ascend.example_rmsnorm import ref_program
 

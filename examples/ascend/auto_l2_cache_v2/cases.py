@@ -105,12 +105,13 @@ def reread(tile: int = 8192, passes: int = 4, tiles: int = 64):
         with T.Kernel(1):
             x = T.alloc_shared((tile,), DTYPE)
             c = T.alloc_shared((tile,), DTYPE)
-            for p in T.serial(passes):
+            T.copy(X[0:tile], c)
+            for _ in T.serial(passes):
                 for it in T.serial(tiles):
                     T.copy(X[it * tile : (it + 1) * tile], x)
                     with T.SimtVF(threads=2048):
                         for i in T.Parallel(tile):
-                            c[i] = x[i] * T.float32(p + 1)
+                            c[i] = c[i] + x[i]
             T.copy(c, C[0:tile])
 
     return main
