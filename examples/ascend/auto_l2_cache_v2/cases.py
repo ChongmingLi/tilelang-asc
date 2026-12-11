@@ -5,10 +5,12 @@ driver (``run.py``) analyzes the pass decision, runs the kernel on the NPU and
 times it; nothing here knows about cache modes.
 """
 
-from __future__ import annotations
-
 import tilelang
 import tilelang.ascend.language as T
+
+# No `from __future__ import annotations` here: T.prim_func evaluates the
+# annotations of a kernel, and a local shape such as n_b is only in scope when
+# the annotation is still an expression.
 
 ARCH = "dav-3510"
 DTYPE = "float32"
