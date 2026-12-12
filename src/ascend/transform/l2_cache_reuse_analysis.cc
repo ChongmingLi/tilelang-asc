@@ -912,8 +912,6 @@ ReuseAnalysis ReuseAnalysis::Analyze(const AccessCollection &collection) {
         if (!positive || relation.level != EvidenceLevel::kProven) {
           continue;
         }
-        analysis.sites[i].reuse_partners.push_back(j);
-        analysis.sites[j].reuse_partners.push_back(i);
         read_pairs.emplace_back(i, j);
       }
     }

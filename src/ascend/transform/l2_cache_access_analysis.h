@@ -128,8 +128,6 @@ struct AccessCollection {
   // user declared as possibly aliasing.
   StorageSet unmodeled_storages;
 
-  /*! \brief Number of GM access sites, modelled and not. */
-  size_t total_sites() const { return sites.size(); }
 
   /*! \brief Collect and normalize every GM access of \p func. */
   static AccessCollection Collect(const PrimFunc &func);

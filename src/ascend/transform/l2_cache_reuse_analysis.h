@@ -95,8 +95,6 @@ struct SiteReuse {
   uint8_t scope = kNoScope;
   EvidenceLevel evidence = EvidenceLevel::kUnknown;
   std::vector<Conclusion> conclusions;
-  /*! \brief Sites proven to read the same bytes as this one. */
-  std::vector<size_t> reuse_partners;
   /*!
    * \brief Lower bound on the bytes that compete for L2 between two proven
    *        reads of this site's data: the reused working set plus the loads
