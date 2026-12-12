@@ -75,8 +75,10 @@ AI_CORE_FIELDS_CUBE = (
     ("aic_mte1_ratio", "MTE1 cycle 占比"),
     ("aic_mte2_time(us)", "MTE2（GM → L1 搬运）耗时"),
     ("aic_mte2_ratio", "MTE2 cycle 占比"),
-    ("aic_mte3_time(us)", "MTE3（L0C → GM 搬运）耗时"),
+    ("aic_mte3_time(us)", "MTE3 耗时（Cube 路径上写回走 fixpipe，这里恒为 0）"),
     ("aic_mte3_ratio", "MTE3 cycle 占比"),
+    ("aic_fixpipe_time(us)", "fixpipe（L0C → GM 写回）耗时"),
+    ("aic_fixpipe_ratio", "fixpipe cycle 占比"),
     ("aic_mac_time(us)", "mac（矩阵乘）耗时"),
     ("aic_mac_ratio", "mac cycle 占比"),
 )
