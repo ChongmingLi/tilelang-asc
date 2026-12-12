@@ -16,13 +16,50 @@ ARCH = "dav-3510"
 DTYPE = "float32"
 
 
-def exp_a(tile: int = 8192, stream_tiles: int = 4096):
-    """A -> B -> A.
+def exp_a(tile: int = 8192, a_tiles: int = 2048, stream_tiles: int = 4096):
+    """A -> B -> A with a reused working set of ``a_tiles`` tiles.
 
-    One block reads a tile of A, streams ``stream_tiles`` tiles of B, and then
-    reads the same tile of A again. B is a proven one-pass stream and the two
-    reads of A are a proven reuse, so the policy is expected to retain A and
-    bypass B.
+    One block walks all ``a_tiles`` tiles of A, streams ``stream_tiles`` tiles
+    of B, and then walks A again. With the defaults A is 64 MiB read twice
+    around a 128 MiB stream, so the reused working set is no longer negligible
+    next to the stream. B is a proven one-pass stream and the two passes over
+    A are a proven reuse, so the policy is expected to retain A and bypass B.
+    """
+    n_a = tile * a_tiles
+    n_b = tile * stream_tiles
+
+    @T.prim_func
+    def main(A: T.Tensor((n_a,), DTYPE), B: T.Tensor((n_b,), DTYPE), C: T.Tensor((tile,), DTYPE)):
+        with T.Kernel(1):
+            a1 = T.alloc_shared((tile,), DTYPE)
+            a2 = T.alloc_shared((tile,), DTYPE)
+            b = T.alloc_shared((tile,), DTYPE)
+            c = T.alloc_shared((tile,), DTYPE)
+            for it in T.serial(a_tiles):
+                T.copy(A[it * tile : (it + 1) * tile], a1)
+                with T.SimtVF(threads=2048):
+                    for i in T.Parallel(tile):
+                        c[i] = a1[i] * T.float32(1e-3)
+            for step in T.serial(stream_tiles):
+                T.copy(B[step * tile : (step + 1) * tile], b)
+                with T.SimtVF(threads=2048):
+                    for i in T.Parallel(tile):
+                        c[i] = c[i] + b[i] * T.float32(1e-6)
+            for it in T.serial(a_tiles):
+                T.copy(A[it * tile : (it + 1) * tile], a2)
+                with T.SimtVF(threads=2048):
+                    for i in T.Parallel(tile):
+                        c[i] = c[i] + a2[i] * T.float32(1e-3)
+            T.copy(c, C[0:tile])
+
+    return main
+
+
+def exp_a_small(tile: int = 8192, stream_tiles: int = 4096):
+    """A -> B -> A with a single reused tile (32 KiB).
+
+    The earlier shape of the experiment: the reused working set is negligible
+    next to the stream, which is what made the bypass a net loss.
     """
     n_b = tile * stream_tiles
 
@@ -133,7 +170,8 @@ def gemm(M: int = 4096, N: int = 4096, K: int = 4096, dtype: str = "bfloat16"):
 
 # name -> (builder, description)
 CASES = {
-    "exp_a": (exp_a, "A -> B -> A: retain the reused tile, bypass the stream"),
+    "exp_a": (exp_a, "A -> B -> A with a 64 MiB reused working set"),
+    "exp_a_small": (exp_a_small, "A -> B -> A with a single reused 32 KiB tile"),
     "exp_b": (exp_b, "shared parameter next to a private stream"),
     "vecadd": (vecadd, "streaming vector add"),
     "reread": (reread, "the same tiles read several times"),
