@@ -55,65 +55,6 @@ def exp_a(tile: int = 8192, a_tiles: int = 2048, stream_tiles: int = 4096):
     return main
 
 
-def exp_a_small(tile: int = 8192, stream_tiles: int = 4096):
-    """A -> B -> A with a single reused tile (32 KiB).
-
-    The earlier shape of the experiment: the reused working set is negligible
-    next to the stream, which is what made the bypass a net loss.
-    """
-    n_b = tile * stream_tiles
-
-    @T.prim_func
-    def main(A: T.Tensor((tile,), DTYPE), B: T.Tensor((n_b,), DTYPE), C: T.Tensor((tile,), DTYPE)):
-        with T.Kernel(1):
-            a1 = T.alloc_shared((tile,), DTYPE)
-            a2 = T.alloc_shared((tile,), DTYPE)
-            b = T.alloc_shared((tile,), DTYPE)
-            T.copy(A[0:tile], a1)
-            for step in T.serial(stream_tiles):
-                T.copy(B[step * tile : (step + 1) * tile], b)
-                with T.SimtVF(threads=2048):
-                    for i in T.Parallel(tile):
-                        a1[i] = a1[i] + b[i] * T.float32(1e-3)
-            T.copy(A[0:tile], a2)
-            with T.SimtVF(threads=2048):
-                for i in T.Parallel(tile):
-                    a2[i] = a2[i] + a1[i]
-            T.copy(a2, C[0:tile])
-
-    return main
-
-
-def exp_c(m: int = 8192, n: int = 8192, blocks: int = 64, tile_rows: int = 1, num_stages: int = 2):
-    """Z = X + Y on two [8192, 8192] half matrices, ping-pong pipelined.
-
-    The matrices are split evenly over ``blocks`` AIV cores, so each core owns
-    ``m // blocks`` rows. Inside a core the copies and the vector add are
-    pipelined with ``num_stages`` buffer versions, which is the Ping-Pong
-    double buffering: while one tile is computed, the next one is moved.
-    """
-    rows_per_block = m // blocks
-    iterations = rows_per_block // tile_rows
-
-    @T.prim_func
-    def main(X: T.Tensor((m, n), "float16"), Y: T.Tensor((m, n), "float16"), Z: T.Tensor((m, n), "float16")):
-        with T.Kernel(blocks) as bx:
-            x_ub = T.alloc_shared((tile_rows, n), "float16")
-            y_ub = T.alloc_shared((tile_rows, n), "float16")
-            z_ub = T.alloc_shared((tile_rows, n), "float16")
-            T.annotate_buffer_versions({x_ub: num_stages, y_ub: num_stages, z_ub: num_stages})
-            for step in T.Pipelined(iterations, num_stages=num_stages):
-                row = bx * rows_per_block + step * tile_rows
-                T.copy(X[row : row + tile_rows, :], x_ub)
-                T.copy(Y[row : row + tile_rows, :], y_ub)
-                with T.SimtVF(threads=2048):
-                    for i, j in T.Parallel(tile_rows, n):
-                        z_ub[i, j] = x_ub[i, j] + y_ub[i, j]
-                T.copy(z_ub, Z[row : row + tile_rows, :])
-
-    return main
-
-
 def exp_b(tile: int = 8192, blocks: int = 8, iters: int = 4096):
     """A parameter every block reads, next to a private stream.
 
@@ -201,7 +142,6 @@ def gemm(M: int = 4096, N: int = 4096, K: int = 4096, dtype: str = "bfloat16"):
 # name -> (builder, description)
 CASES = {
     "exp_a": (exp_a, "A -> B -> A with a 64 MiB reused working set"),
-    "exp_a_small": (exp_a_small, "A -> B -> A with a single reused 32 KiB tile"),
     "exp_b": (exp_b, "shared parameter next to a private stream"),
     "exp_c": (exp_c, "half [8192, 8192] matrix add, ping-pong pipelined over 64 cores"),
     "vecadd": (vecadd, "streaming vector add"),

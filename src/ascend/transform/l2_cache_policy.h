@@ -89,50 +89,22 @@ struct L2HwProfile {
   std::optional<int> PathDefault(AccessPath path) const;
 };
 
-/*! \brief Per-block cache pressure of one kernel. */
-struct CachePressure {
-  /*! \brief Lower bound on the GM load bytes one block transfers. */
-  int64_t load_bytes_per_block = 0;
-  /*! \brief Lower bound on the bytes a proven reuse keeps live in one block. */
-  int64_t reused_working_set_bytes = 0;
-};
-
-/*!
- * \brief Bound the cache pressure of \p collection.
- *
- * Block identifiers are not an execution order, so nothing here is multiplied
- * by the number of blocks: the result is what one block does on its own. That
- * under-counts a multi-block launch, which keeps the policy conservative.
- */
-CachePressure ComputeCachePressure(const AccessCollection &collection,
-                                   const ReuseAnalysis &reuse);
-
 /*! \brief Everything the policy may look at for one site. */
 struct PolicyInput {
   AccessOperation operation = AccessOperation::kOther;
   AccessPath path = AccessPath::kUnknown;
   bool has_explicit_hint = false;
   int explicit_mode = 0;
+  /*! \brief The access region is resolved; an unresolved one keeps default. */
   bool region_resolved = false;
-  bool footprint_known = false;
-  int64_t footprint_bytes = -1;
   ReuseResult reuse = ReuseResult::kUnknown;
-  uint8_t reuse_scope = kNoScope;
   EvidenceLevel evidence = EvidenceLevel::kUnknown;
-  bool has_unmodeled_alias = false;
-  int64_t retention_interval_bytes = -1;
-  CachePressure pressure;
   /*!
-   * \brief Keep the pre-2026-12 pressure gate for a proven one-pass load.
-   *
-   * The policy injects NOTALLOC_KEEP for every proven kNoReuse load. Setting
-   * this restores the earlier rule, which additionally required the per-block
-   * cache pressure to reach the L2 capacity, so that an experiment can compare
-   * both policies on one build.
+   * \brief Lower bound on the bytes that compete for L2 between two proven
+   *        reads of this site's data; -1 when no such interval is proven.
    */
-  bool require_pressure = false;
+  int64_t retention_interval_bytes = -1;
 };
-
 /*! \brief Policy verdict for one site. */
 struct PolicyDecision {
   DecisionSource source = DecisionSource::kDefault;

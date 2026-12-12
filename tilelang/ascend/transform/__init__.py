@@ -364,7 +364,7 @@ def AutoL2Cache(arch: str):
     return _ffi_api.AutoL2Cache(arch)  # type: ignore
 
 
-def AutoL2CacheReport(mod, arch: str, capacity_bytes: int = -1, require_pressure: bool = False):
+def AutoL2CacheReport(mod, arch: str, capacity_bytes: int = -1):
     """Analyze a module and return the whole AutoL2Cache report as JSON.
 
     The report contains the coverage counters, the per-site analysis
@@ -382,7 +382,7 @@ def AutoL2CacheReport(mod, arch: str, capacity_bytes: int = -1, require_pressure
     capacity_bytes : int
         L2 capacity the policy assumes; negative keeps the profile value.
     """
-    return _ffi_api.AutoL2CacheReport(mod, arch, capacity_bytes, require_pressure)  # type: ignore
+    return _ffi_api.AutoL2CacheReport(mod, arch, capacity_bytes)  # type: ignore
 
 
 def L2DecideCachePolicy(
@@ -391,17 +391,10 @@ def L2DecideCachePolicy(
     has_explicit_hint: bool = False,
     explicit_mode: int = 0,
     region_resolved: bool = True,
-    footprint_known: bool = True,
-    footprint_bytes: int = -1,
     reuse: int = 2,
-    reuse_scope: int = 0,
     evidence: int = 2,
-    has_unmodeled_alias: bool = False,
     retention_interval_bytes: int = -1,
-    load_bytes_per_block: int = 0,
-    reused_working_set_bytes: int = 0,
     l2_capacity_bytes: int = -1,
-    require_pressure: bool = False,
 ):
     """Decide one site from plain integers and return the verdict as JSON.
 
@@ -416,19 +409,11 @@ def L2DecideCachePolicy(
         has_explicit_hint,
         explicit_mode,
         region_resolved,
-        footprint_known,
-        footprint_bytes,
         reuse,
-        reuse_scope,
         evidence,
-        has_unmodeled_alias,
         retention_interval_bytes,
-        load_bytes_per_block,
-        reused_working_set_bytes,
         l2_capacity_bytes,
-        require_pressure,
     )
-
 
 __all__ = [
     "NormalizeAscendFractalStorage",

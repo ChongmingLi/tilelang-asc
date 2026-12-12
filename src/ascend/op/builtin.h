@@ -19,10 +19,6 @@ static constexpr const char *kEnableAutoSchedule = "tl.enable_auto_schedule";
 static constexpr const char *kEnableAutoL2Cache = "tl.enable_auto_l2_cache";
 static constexpr const char *kAutoL2CacheVerbose = "tl.auto_l2_cache_verbose";
 static constexpr const char *kL2CacheSizeBytes = "tl.l2_cache_size_bytes";
-// Restores the pre-2026-12 rule that a proven one-pass load is only bypassed
-// once the per-block cache pressure reaches the L2 capacity. The default is
-// off: a proven kNoReuse load is bypassed unconditionally.
-static constexpr const char *kL2CachePressureGate = "tl.l2_cache_pressure_gate";
 
 /*!
  * \brief Marker op for user-declared auto-schedule conflict facts.

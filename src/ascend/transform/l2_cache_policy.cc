@@ -49,15 +49,6 @@ std::string DescribeBytes(int64_t bytes) {
   return bytes < 0 ? "unknown" : std::to_string(bytes);
 }
 
-int64_t SaturatingAdd(int64_t a, int64_t b) {
-  if (a < 0 || b < 0) {
-    return -1;
-  }
-  if (a > std::numeric_limits<int64_t>::max() - b) {
-    return std::numeric_limits<int64_t>::max();
-  }
-  return a + b;
-}
 
 /*! \brief Whether \p path is a GM load route this version may optimize. */
 bool IsOptimizableLoadPath(AccessPath path) {
@@ -147,37 +138,6 @@ const char *DecisionReasonName(DecisionReason reason) {
   return "unknown_reuse";
 }
 
-CachePressure ComputeCachePressure(const AccessCollection &collection,
-                                   const ReuseAnalysis &reuse) {
-  CachePressure pressure;
-  for (size_t i = 0; i < collection.sites.size(); ++i) {
-    const AccessSite &site = collection.sites[i];
-    if (site.operation != AccessOperation::kLoad) {
-      continue;
-    }
-    if (site.bytes_per_block > 0) {
-      pressure.load_bytes_per_block =
-          SaturatingAdd(pressure.load_bytes_per_block, site.bytes_per_block);
-    }
-    const SiteReuse &site_reuse = reuse.sites[i];
-    if (site_reuse.result == ReuseResult::kReuse &&
-        site_reuse.evidence == EvidenceLevel::kProven &&
-        site.bytes_per_exec > 0) {
-      // One execution is a lower bound of the distinct bytes a reuse keeps
-      // live in a block, whatever its iteration count is.
-      pressure.reused_working_set_bytes = SaturatingAdd(
-          pressure.reused_working_set_bytes, site.bytes_per_exec);
-    }
-  }
-  if (pressure.load_bytes_per_block < 0) {
-    pressure.load_bytes_per_block = -1;
-  }
-  if (pressure.reused_working_set_bytes < 0) {
-    pressure.reused_working_set_bytes = -1;
-  }
-  return pressure;
-}
-
 PolicyDecision DecideL2CachePolicy(const PolicyInput &input,
                                    const L2HwProfile &profile) {
   PolicyDecision decision;
@@ -246,29 +206,10 @@ PolicyDecision DecideL2CachePolicy(const PolicyInput &input,
     // lose a reuse of its own data and only removes L2 pollution. The verdict
     // already encodes every condition the reuse analysis proved: no same-site
     // overlap, no cross-site overlap, no cross-block sharing, a resolved
-    // region and no unmodelled alias. Nothing is re-checked here.
-    if (input.require_pressure) {
-      // Pre-2026-12 rule, kept only so an experiment can compare both policies
-      // on one build: the per-block pressure had to reach the L2 capacity.
-      const int64_t pressure =
-          SaturatingAdd(input.pressure.load_bytes_per_block,
-                        input.pressure.reused_working_set_bytes);
-      if (pressure < 0 || pressure < profile.l2_capacity_bytes) {
-        decision.reason = DecisionReason::kCachePressureNotMet;
-        decision.detail = "one block moves " + DescribeBytes(pressure) +
-                          " bytes, below the L2 capacity of " +
-                          DescribeBytes(profile.l2_capacity_bytes);
-        return decision;
-      }
-      decision.mode = kL2LoadNotallocKeep;
-      decision.reason = DecisionReason::kProvenStreaming;
-      decision.detail = "proven one-pass load bypasses L2 under " +
-                        DescribeBytes(pressure) + " bytes of block pressure";
-    } else {
-      decision.mode = kL2LoadNotallocKeep;
-      decision.reason = DecisionReason::kProvenStreaming;
-      decision.detail = "proven one-pass load bypasses L2 unconditionally";
-    }
+    // region and no unmodelled alias, so nothing is re-checked here.
+    decision.mode = kL2LoadNotallocKeep;
+    decision.reason = DecisionReason::kProvenStreaming;
+    decision.detail = "proven one-pass load bypasses L2";
   } else {
     decision.reason = input.evidence == EvidenceLevel::kLikely
                           ? DecisionReason::kLikelyStreaming
