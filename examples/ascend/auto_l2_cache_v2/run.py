@@ -48,6 +48,13 @@ STORE_MODE = re.compile(r"static_cast<asc_store_l2_cache_mode>\((\d+)\)")
 
 def tensors(name: str, torch):
     if name == "exp_a":
+        tile, a_tiles, tiles = 8192, 2048, 4096
+        return {
+            "A": torch.randn(tile * a_tiles, device="npu"),
+            "B": torch.randn(tile * tiles, device="npu"),
+            "C": torch.zeros(tile, device="npu"),
+        }, {"tile": tile, "a_tiles": a_tiles, "tiles": tiles}
+    if name == "exp_a_small":
         tile, tiles = 8192, 4096
         return {
             "A": torch.randn(tile, device="npu"),
@@ -95,6 +102,10 @@ def tensors(name: str, torch):
 
 def reference(name: str, data: dict, meta: dict, torch):
     if name == "exp_a":
+        tile, a_tiles, tiles = meta["tile"], meta["a_tiles"], meta["tiles"]
+        a_view = data["A"].view(a_tiles, tile)
+        return a_view[-1] * 1e-3 + 1e-6 * data["B"].double().sum().float() + 1e-3 * a_view.double().sum(0).float()
+    if name == "exp_a_small":
         tile, tiles = meta["tile"], meta["tiles"]
         return 2 * data["A"] + 1e-3 * data["B"].view(tiles, tile).double().sum(0).float()
     if name == "exp_b":
@@ -121,6 +132,7 @@ def reference(name: str, data: dict, meta: dict, torch):
 def call_args(name: str, data: dict):
     order = {
         "exp_a": ("A", "B", "C"),
+        "exp_a_small": ("A", "B", "C"),
         "exp_b": ("X", "W", "C"),
         "vecadd": ("A", "B", "C"),
         "reread": ("X", "C"),
