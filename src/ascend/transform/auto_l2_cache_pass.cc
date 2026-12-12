@@ -102,7 +102,7 @@ struct FunctionReport {
 
 /*! \brief Run the three stages on \p func. */
 FunctionReport AnalyzeFunction(const PrimFunc &func, const L2HwProfile &profile,
-                               int64_t capacity_bytes) {
+                               int64_t capacity_bytes, bool require_pressure) {
   FunctionReport report;
   report.capacity_bytes = capacity_bytes;
   report.collection = AccessCollection::Collect(func);
@@ -127,6 +127,7 @@ FunctionReport AnalyzeFunction(const PrimFunc &func, const L2HwProfile &profile,
         report.collection.unmodeled_storages.count(site.storage) > 0;
     input.retention_interval_bytes = reuse.retention_interval_bytes;
     input.pressure = report.pressure;
+    input.require_pressure = require_pressure;
     SiteReport entry;
     entry.index = i;
     entry.decision = DecideL2CachePolicy(input, profile);
@@ -364,9 +365,11 @@ tvm::transform::Pass AutoL2Cache(const String &arch) {
     }
     const bool verbose =
         ctx->GetConfig<Bool>(kAutoL2CacheVerbose, Bool(false)).value();
+    const bool require_pressure =
+        ctx->GetConfig<Bool>(kL2CachePressureGate, Bool(false)).value();
 
-    const ascend::FunctionReport report =
-        ascend::AnalyzeFunction(func, profile, profile.l2_capacity_bytes);
+    const ascend::FunctionReport report = ascend::AnalyzeFunction(
+        func, profile, profile.l2_capacity_bytes, require_pressure);
     if (verbose) {
       ascend::LogReport(report);
     }
@@ -388,7 +391,8 @@ tvm::transform::Pass AutoL2Cache(const String &arch) {
  * \param capacity_bytes L2 capacity the policy assumes; negative keeps the
  *        profile value.
  */
-String AutoL2CacheReport(IRModule mod, String arch, int64_t capacity_bytes) {
+String AutoL2CacheReport(IRModule mod, String arch, int64_t capacity_bytes,
+                        bool require_pressure) {
   const ascend::L2HwProfile *base_profile =
       ascend::L2HwProfile::Get(std::string(arch));
   if (base_profile == nullptr) {
@@ -413,7 +417,8 @@ String AutoL2CacheReport(IRModule mod, String arch, int64_t capacity_bytes) {
     os << "{\"name\":" << ascend::JsonString(gvar->name_hint) << ",\"report\":"
        << ascend::RenderReport(
               ascend::AnalyzeFunction(GetRef<PrimFunc>(func), profile,
-                                      profile.l2_capacity_bytes),
+                                      profile.l2_capacity_bytes,
+                                      require_pressure),
               profile.arch)
        << "}";
   }
@@ -438,7 +443,7 @@ String L2DecideCachePolicy(int64_t operation, int64_t path,
                            int64_t retention_interval_bytes,
                            int64_t load_bytes_per_block,
                            int64_t reused_working_set_bytes,
-                           int64_t l2_capacity_bytes) {
+                           int64_t l2_capacity_bytes, bool require_pressure) {
   const ascend::L2HwProfile *base_profile =
       ascend::L2HwProfile::Get("dav-3510");
   ascend::L2HwProfile profile = *base_profile;
@@ -460,6 +465,7 @@ String L2DecideCachePolicy(int64_t operation, int64_t path,
   input.retention_interval_bytes = retention_interval_bytes;
   input.pressure.load_bytes_per_block = load_bytes_per_block;
   input.pressure.reused_working_set_bytes = reused_working_set_bytes;
+  input.require_pressure = require_pressure;
   const ascend::PolicyDecision decision =
       ascend::DecideL2CachePolicy(input, profile);
   std::ostringstream os;

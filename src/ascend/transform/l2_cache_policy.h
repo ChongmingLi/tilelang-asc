@@ -122,6 +122,15 @@ struct PolicyInput {
   bool has_unmodeled_alias = false;
   int64_t retention_interval_bytes = -1;
   CachePressure pressure;
+  /*!
+   * \brief Keep the pre-2026-12 pressure gate for a proven one-pass load.
+   *
+   * The policy injects NOTALLOC_KEEP for every proven kNoReuse load. Setting
+   * this restores the earlier rule, which additionally required the per-block
+   * cache pressure to reach the L2 capacity, so that an experiment can compare
+   * both policies on one build.
+   */
+  bool require_pressure = false;
 };
 
 /*! \brief Policy verdict for one site. */
