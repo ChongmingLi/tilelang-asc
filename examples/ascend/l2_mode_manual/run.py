@@ -67,8 +67,34 @@ L2_FIELDS = (
     ("aiv_read_local_l2_miss", "读 Cache 缺失次数"),
     ("aiv_read_local_l2_victim", "读 Cache 未命中并触发换出的次数"),
 )
-L2_COUNTERS = tuple(name for name, _ in L2_FIELDS)
-PIPE_COUNTERS = tuple(name for name, _ in AI_CORE_FIELDS)
+# The Cube path reports on the AIC counters; the vector path on the AIV ones.
+AI_CORE_FIELDS_CUBE = (
+    ("Task Duration(us)", "任务总时间（算子执行时间以该参数为准）"),
+    ("aic_total_cycles", "Task 执行总 cycle 数（Cube）"),
+    ("aic_mte1_time(us)", "MTE1（L1 → L0 搬运）耗时"),
+    ("aic_mte1_ratio", "MTE1 cycle 占比"),
+    ("aic_mte2_time(us)", "MTE2（GM → L1 搬运）耗时"),
+    ("aic_mte2_ratio", "MTE2 cycle 占比"),
+    ("aic_mte3_time(us)", "MTE3（L0C → GM 搬运）耗时"),
+    ("aic_mte3_ratio", "MTE3 cycle 占比"),
+    ("aic_mac_time(us)", "mac（矩阵乘）耗时"),
+    ("aic_mac_ratio", "mac cycle 占比"),
+)
+L2_FIELDS_CUBE = (
+    ("Task Duration(us)", "任务总时间"),
+    ("aic_total_cycles", "Task 执行总 cycle 数（Cube）"),
+    ("aic_write_local_l2_hit", "写 Cache 命中次数"),
+    ("aic_write_local_l2_miss", "写 Cache 缺失后重新分配次数"),
+    ("aic_read_local_l2_hit", "读 Cache 命中次数"),
+    ("aic_read_local_l2_miss", "读 Cache 缺失次数"),
+    ("aic_read_local_l2_victim", "读 Cache 未命中并触发换出的次数"),
+)
+FIELDS = {
+    "vec": (AI_CORE_FIELDS, L2_FIELDS),
+    "cube": (AI_CORE_FIELDS_CUBE, L2_FIELDS_CUBE),
+}
+L2_COUNTERS = tuple(name for name, _ in L2_FIELDS) + tuple(name for name, _ in L2_FIELDS_CUBE)
+PIPE_COUNTERS = tuple(name for name, _ in AI_CORE_FIELDS) + tuple(name for name, _ in AI_CORE_FIELDS_CUBE)
 
 
 def build(load_mode: int):
@@ -296,25 +322,28 @@ def main() -> int:
         record["variants"][name]["l2"] = profile(kernel, tensors, torch, torch_npu, "L2Cache", L2_COUNTERS)
 
     # ---- report ------------------------------------------------------------
+    ai_fields, l2_fields = FIELDS[args.case]
+    prefix = "aiv" if args.case == "vec" else "aic"
+
     print("\n== 表1 AI Core 性能指标 ==")
     print(f"{'字段':<24}{'含义':<34}{'fv':>14}{'keep':>14}")
-    for field, meaning in AI_CORE_FIELDS:
+    for field, meaning in ai_fields:
         a = record["variants"]["fv"]["ai_core"].get("medians", {}).get(field)
         b = record["variants"]["keep"]["ai_core"].get("medians", {}).get(field)
         print(f"{field:<24}{meaning:<34}{_fmt(a):>14}{_fmt(b):>14}")
 
     print("\n== 表2 L2 Cache 性能指标 ==")
     print(f"{'字段':<30}{'含义':<44}{'fv':>14}{'keep':>14}")
-    for field, meaning in L2_FIELDS:
+    for field, meaning in l2_fields:
         a = record["variants"]["fv"]["l2"].get("medians", {}).get(field)
         b = record["variants"]["keep"]["l2"].get("medians", {}).get(field)
         print(f"{field:<30}{meaning:<44}{_fmt(a):>14}{_fmt(b):>14}")
 
     for name in ("fv", "keep"):
         m = record["variants"][name]["l2"].get("medians", {})
-        hit = m.get("aiv_read_local_l2_hit") or 0
-        miss = m.get("aiv_read_local_l2_miss") or 0
-        victim = m.get("aiv_read_local_l2_victim") or 0
+        hit = m.get(f"{prefix}_read_local_l2_hit") or 0
+        miss = m.get(f"{prefix}_read_local_l2_miss") or 0
+        victim = m.get(f"{prefix}_read_local_l2_victim") or 0
         total = hit + miss + victim
         record["variants"][name]["l2_hit_ratio"] = hit / total if total else None
         print(f"[{name}] L2 Cache 命中率 = {hit:.0f} / ({hit:.0f} + {miss:.0f} + {victim:.0f}) = "
