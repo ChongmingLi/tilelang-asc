@@ -242,30 +242,33 @@ PolicyDecision DecideL2CachePolicy(const PolicyInput &input,
                       DescribeBytes(input.retention_interval_bytes) +
                       " bytes of interval pressure";
   } else if (input.reuse == ReuseResult::kNoReuse) {
-    if (input.has_unmodeled_alias) {
-      decision.reason = DecisionReason::kUnknownReuse;
-      decision.detail = "an access outside the modelled sites touches the "
-                        "same storage";
-      return decision;
+    // A proven one-pass load never reads a byte twice, so NOTALLOC_KEEP cannot
+    // lose a reuse of its own data and only removes L2 pollution. The verdict
+    // already encodes every condition the reuse analysis proved: no same-site
+    // overlap, no cross-site overlap, no cross-block sharing, a resolved
+    // region and no unmodelled alias. Nothing is re-checked here.
+    if (input.require_pressure) {
+      // Pre-2026-12 rule, kept only so an experiment can compare both policies
+      // on one build: the per-block pressure had to reach the L2 capacity.
+      const int64_t pressure =
+          SaturatingAdd(input.pressure.load_bytes_per_block,
+                        input.pressure.reused_working_set_bytes);
+      if (pressure < 0 || pressure < profile.l2_capacity_bytes) {
+        decision.reason = DecisionReason::kCachePressureNotMet;
+        decision.detail = "one block moves " + DescribeBytes(pressure) +
+                          " bytes, below the L2 capacity of " +
+                          DescribeBytes(profile.l2_capacity_bytes);
+        return decision;
+      }
+      decision.mode = kL2LoadNotallocKeep;
+      decision.reason = DecisionReason::kProvenStreaming;
+      decision.detail = "proven one-pass load bypasses L2 under " +
+                        DescribeBytes(pressure) + " bytes of block pressure";
+    } else {
+      decision.mode = kL2LoadNotallocKeep;
+      decision.reason = DecisionReason::kProvenStreaming;
+      decision.detail = "proven one-pass load bypasses L2 unconditionally";
     }
-    if (!input.footprint_known || input.footprint_bytes <= 0) {
-      decision.reason = DecisionReason::kUnknownAccess;
-      decision.detail = "the footprint has no positive lower bound";
-      return decision;
-    }
-    const int64_t pressure = SaturatingAdd(input.pressure.load_bytes_per_block,
-                                           input.pressure.reused_working_set_bytes);
-    if (pressure < 0 || pressure < profile.l2_capacity_bytes) {
-      decision.reason = DecisionReason::kCachePressureNotMet;
-      decision.detail = "one block moves " + DescribeBytes(pressure) +
-                        " bytes, below the L2 capacity of " +
-                        DescribeBytes(profile.l2_capacity_bytes);
-      return decision;
-    }
-    decision.mode = kL2LoadNotallocKeep;
-    decision.reason = DecisionReason::kProvenStreaming;
-    decision.detail = "proven one-pass load bypasses L2 under " +
-                      DescribeBytes(pressure) + " bytes of block pressure";
   } else {
     decision.reason = input.evidence == EvidenceLevel::kLikely
                           ? DecisionReason::kLikelyStreaming
