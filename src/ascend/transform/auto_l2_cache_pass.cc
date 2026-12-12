@@ -84,6 +84,41 @@ private:
   const DecisionMap &decisions_;
 };
 
+/*! \brief Per-block cache pressure of one kernel, reported for diagnostics. */
+struct CachePressure {
+  /*! \brief Lower bound on the GM load bytes one block transfers. */
+  int64_t load_bytes_per_block = 0;
+  /*! \brief Lower bound on the bytes a proven reuse keeps live in one block. */
+  int64_t reused_working_set_bytes = 0;
+};
+
+/*!
+ * \brief Bound the cache pressure of \p collection.
+ *
+ * Block identifiers are not an execution order, so nothing here is multiplied
+ * by the number of blocks: the result is what one block does on its own.
+ */
+CachePressure ComputeCachePressure(const AccessCollection &collection,
+                                   const ReuseAnalysis &reuse) {
+  CachePressure pressure;
+  for (size_t i = 0; i < collection.sites.size(); ++i) {
+    const AccessSite &site = collection.sites[i];
+    if (site.operation != AccessOperation::kLoad) {
+      continue;
+    }
+    if (site.bytes_per_block > 0) {
+      pressure.load_bytes_per_block += site.bytes_per_block;
+    }
+    const SiteReuse &site_reuse = reuse.sites[i];
+    if (site_reuse.result == ReuseResult::kReuse &&
+        site_reuse.evidence == EvidenceLevel::kProven &&
+        site.bytes_per_exec > 0) {
+      pressure.reused_working_set_bytes += site.bytes_per_exec;
+    }
+  }
+  return pressure;
+}
+
 /*! \brief One analyzed site with the verdict the policy reached for it. */
 struct SiteReport {
   /*! \brief Index into AccessCollection::sites and ReuseAnalysis::sites. */
@@ -102,7 +137,7 @@ struct FunctionReport {
 
 /*! \brief Run the three stages on \p func. */
 FunctionReport AnalyzeFunction(const PrimFunc &func, const L2HwProfile &profile,
-                               int64_t capacity_bytes, bool require_pressure) {
+                               int64_t capacity_bytes) {
   FunctionReport report;
   report.capacity_bytes = capacity_bytes;
   report.collection = AccessCollection::Collect(func);
@@ -118,16 +153,9 @@ FunctionReport AnalyzeFunction(const PrimFunc &func, const L2HwProfile &profile,
     input.has_explicit_hint = site.has_explicit_hint;
     input.explicit_mode = site.explicit_mode;
     input.region_resolved = site.region_resolved;
-    input.footprint_known = site.footprint_known;
-    input.footprint_bytes = site.footprint_bytes;
     input.reuse = reuse.result;
-    input.reuse_scope = reuse.scope;
     input.evidence = reuse.evidence;
-    input.has_unmodeled_alias =
-        report.collection.unmodeled_storages.count(site.storage) > 0;
     input.retention_interval_bytes = reuse.retention_interval_bytes;
-    input.pressure = report.pressure;
-    input.require_pressure = require_pressure;
     SiteReport entry;
     entry.index = i;
     entry.decision = DecideL2CachePolicy(input, profile);
@@ -365,11 +393,8 @@ tvm::transform::Pass AutoL2Cache(const String &arch) {
     }
     const bool verbose =
         ctx->GetConfig<Bool>(kAutoL2CacheVerbose, Bool(false)).value();
-    const bool require_pressure =
-        ctx->GetConfig<Bool>(kL2CachePressureGate, Bool(false)).value();
-
-    const ascend::FunctionReport report = ascend::AnalyzeFunction(
-        func, profile, profile.l2_capacity_bytes, require_pressure);
+    const ascend::FunctionReport report =
+        ascend::AnalyzeFunction(func, profile, profile.l2_capacity_bytes);
     if (verbose) {
       ascend::LogReport(report);
     }
@@ -391,8 +416,7 @@ tvm::transform::Pass AutoL2Cache(const String &arch) {
  * \param capacity_bytes L2 capacity the policy assumes; negative keeps the
  *        profile value.
  */
-String AutoL2CacheReport(IRModule mod, String arch, int64_t capacity_bytes,
-                        bool require_pressure) {
+String AutoL2CacheReport(IRModule mod, String arch, int64_t capacity_bytes) {
   const ascend::L2HwProfile *base_profile =
       ascend::L2HwProfile::Get(std::string(arch));
   if (base_profile == nullptr) {
@@ -417,8 +441,7 @@ String AutoL2CacheReport(IRModule mod, String arch, int64_t capacity_bytes,
     os << "{\"name\":" << ascend::JsonString(gvar->name_hint) << ",\"report\":"
        << ascend::RenderReport(
               ascend::AnalyzeFunction(GetRef<PrimFunc>(func), profile,
-                                      profile.l2_capacity_bytes,
-                                      require_pressure),
+                                      profile.l2_capacity_bytes),
               profile.arch)
        << "}";
   }
@@ -436,14 +459,10 @@ String AutoL2CacheReport(IRModule mod, String arch, int64_t capacity_bytes,
  */
 String L2DecideCachePolicy(int64_t operation, int64_t path,
                            bool has_explicit_hint, int64_t explicit_mode,
-                           bool region_resolved, bool footprint_known,
-                           int64_t footprint_bytes, int64_t reuse,
-                           int64_t reuse_scope, int64_t evidence,
-                           bool has_unmodeled_alias,
+                           bool region_resolved, int64_t reuse,
+                           int64_t evidence,
                            int64_t retention_interval_bytes,
-                           int64_t load_bytes_per_block,
-                           int64_t reused_working_set_bytes,
-                           int64_t l2_capacity_bytes, bool require_pressure) {
+                           int64_t l2_capacity_bytes) {
   const ascend::L2HwProfile *base_profile =
       ascend::L2HwProfile::Get("dav-3510");
   ascend::L2HwProfile profile = *base_profile;
@@ -456,16 +475,9 @@ String L2DecideCachePolicy(int64_t operation, int64_t path,
   input.has_explicit_hint = has_explicit_hint;
   input.explicit_mode = static_cast<int>(explicit_mode);
   input.region_resolved = region_resolved;
-  input.footprint_known = footprint_known;
-  input.footprint_bytes = footprint_bytes;
   input.reuse = static_cast<ascend::ReuseResult>(reuse);
-  input.reuse_scope = static_cast<uint8_t>(reuse_scope);
   input.evidence = static_cast<ascend::EvidenceLevel>(evidence);
-  input.has_unmodeled_alias = has_unmodeled_alias;
   input.retention_interval_bytes = retention_interval_bytes;
-  input.pressure.load_bytes_per_block = load_bytes_per_block;
-  input.pressure.reused_working_set_bytes = reused_working_set_bytes;
-  input.require_pressure = require_pressure;
   const ascend::PolicyDecision decision =
       ascend::DecideL2CachePolicy(input, profile);
   std::ostringstream os;
@@ -481,7 +493,6 @@ String L2DecideCachePolicy(int64_t operation, int64_t path,
   os << "}";
   return os.str();
 }
-
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
   refl::GlobalDef().def("tl.transform.AutoL2Cache", AutoL2Cache);

@@ -106,16 +106,6 @@ class PassConfigKey(str, Enum):
     """L2 capacity in bytes used by AutoL2Cache; it is also the threshold both
     automatic modes require. Default: the dav-3510 profile (128 MiB)."""
 
-    TL_L2_CACHE_PRESSURE_GATE = "tl.l2_cache_pressure_gate"
-    """Restore the pre-2026-12 pressure gate for a proven one-pass load.
-
-    Default False: a GM load proven to read every byte once is lowered with
-    NOTALLOC_KEEP unconditionally. True restores the earlier rule, which only
-    bypassed such a load once one block's cache pressure reached the L2
-    capacity, so both policies can be compared on one build.
-    """
-
-
     TL_ENABLE_AUTO_WARP_SPECIALIZATION = "tl.enable_auto_warp_specialization"
     """Name of the automatic warp-specialization scheduler to run (e.g.
     "role_based"). Default: unset (disabled)."""

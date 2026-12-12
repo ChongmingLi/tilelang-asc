@@ -71,14 +71,9 @@ def _decide(**kwargs):
         "operation": OPERATION["load"],
         "path": PATH["gm_to_ub"],
         "region_resolved": True,
-        "footprint_known": True,
-        "footprint_bytes": 1 << 20,
         "reuse": REUSE["unknown"],
         "evidence": EVIDENCE["unknown"],
-        "load_bytes_per_block": 1 << 20,
-        "reused_working_set_bytes": 0,
         "l2_capacity_bytes": SMALL_L2,
-        "require_pressure": False,
     }
     settings.update(kwargs)
     return json.loads(transform.L2DecideCachePolicy(**settings))
@@ -389,13 +384,6 @@ def test_policy_keeps_an_unresolved_access_at_the_default():
     assert decision["reason"] == "unknown_access"
 
 
-def test_policy_bypasses_a_proven_one_pass_load_with_an_unknown_footprint():
-    # The verdict already proves the data is read once; the policy adds no
-    # footprint condition of its own.
-    decision = _decide(reuse=REUSE["no_reuse"], footprint_known=False, footprint_bytes=-1)
-    assert decision["mode"] == 4
-    assert decision["reason"] == "proven_streaming"
-
 
 @pytest.mark.parametrize("operation", ["store", "atomic", "other"])
 def test_policy_never_optimizes_a_non_load(operation):
@@ -411,25 +399,12 @@ def test_policy_never_optimizes_a_non_load_path(path):
     assert decision["reason"] == "unsupported_path"
 
 
-def test_policy_bypasses_regardless_of_cache_pressure():
-    decision = _decide(
-        reuse=REUSE["no_reuse"],
-        load_bytes_per_block=SMALL_L2 - 1,
-        reused_working_set_bytes=0,
-    )
+def test_policy_bypasses_a_proven_one_pass_load_without_any_threshold():
+    # The policy takes no footprint, pressure or working-set input at all: the
+    # verdict alone decides.
+    decision = _decide(reuse=REUSE["no_reuse"])
     assert decision["mode"] == 4
     assert decision["reason"] == "proven_streaming"
-
-
-def test_policy_pressure_gate_restores_the_old_threshold():
-    decision = _decide(
-        reuse=REUSE["no_reuse"],
-        load_bytes_per_block=SMALL_L2 - 1,
-        reused_working_set_bytes=0,
-        require_pressure=True,
-    )
-    assert decision["mode"] is None
-    assert decision["reason"] == "cache_pressure_not_met"
 
 
 def test_policy_does_not_retain_below_the_interval_threshold():
@@ -453,13 +428,6 @@ def test_policy_does_not_retain_without_a_provable_interval():
     assert decision["mode"] is None
     assert decision["reason"] == "no_benefit"
 
-
-def test_policy_trusts_the_no_reuse_verdict():
-    # An unmodelled alias would prevent the analysis from returning kNoReuse at
-    # all, so the policy does not re-check it.
-    decision = _decide(reuse=REUSE["no_reuse"], has_unmodeled_alias=True)
-    assert decision["mode"] == 4
-    assert decision["reason"] == "proven_streaming"
 
 
 def test_policy_selects_only_modes_the_path_accepts():
@@ -525,9 +493,7 @@ def test_small_proven_stream_is_still_bypassed():
     assert _modes(after) == [4]
 
 
-def test_pressure_gate_keeps_a_small_proven_stream_at_the_default():
-    after = _run(_loop_load(num_blocks=2, tile=1, loops=1), **{"tl.l2_cache_pressure_gate": True})
-    assert _modes(after) == [None]
+
 
 
 def test_explicit_hint_is_never_overwritten():
