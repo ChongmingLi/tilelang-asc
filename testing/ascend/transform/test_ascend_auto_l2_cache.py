@@ -340,7 +340,6 @@ def test_policy_retains_proven_reuse_under_pressure():
     decision = _decide(
         reuse=REUSE["reuse"],
         evidence=EVIDENCE["proven"],
-        reuse_scope=SCOPE["across_sites"],
         retention_interval_bytes=1 << 20,
     )
     assert decision["source"] == "auto"
@@ -359,7 +358,6 @@ def test_policy_keeps_likely_reuse_at_the_default():
     decision = _decide(
         reuse=REUSE["reuse"],
         evidence=EVIDENCE["likely"],
-        reuse_scope=SCOPE["same_site"],
         retention_interval_bytes=1 << 20,
     )
     assert decision["mode"] is None
@@ -411,7 +409,6 @@ def test_policy_does_not_retain_below_the_interval_threshold():
     decision = _decide(
         reuse=REUSE["reuse"],
         evidence=EVIDENCE["proven"],
-        reuse_scope=SCOPE["across_sites"],
         retention_interval_bytes=SMALL_L2 - 1,
     )
     assert decision["mode"] is None
@@ -422,7 +419,6 @@ def test_policy_does_not_retain_without_a_provable_interval():
     decision = _decide(
         reuse=REUSE["reuse"],
         evidence=EVIDENCE["proven"],
-        reuse_scope=SCOPE["across_blocks"],
         retention_interval_bytes=-1,
     )
     assert decision["mode"] is None
