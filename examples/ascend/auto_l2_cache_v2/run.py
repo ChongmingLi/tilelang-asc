@@ -68,6 +68,13 @@ def tensors(name: str, torch):
             "W": torch.randn(tile, device="npu"),
             "C": torch.zeros(tile * blocks * iters, device="npu"),
         }, {"tile": tile}
+    if name == "exp_c":
+        m = n = 8192
+        return {
+            "X": torch.randn(m, n, device="npu").to(torch.float16),
+            "Y": torch.randn(m, n, device="npu").to(torch.float16),
+            "Z": torch.zeros(m, n, device="npu", dtype=torch.float16),
+        }, {"m": m, "n": n}
     if name == "vecadd":
         n = 1 << 28
         return {
@@ -112,6 +119,8 @@ def reference(name: str, data: dict, meta: dict, torch):
     if name == "exp_b":
         tile = meta["tile"]
         return data["X"].view(-1, tile) * data["W"]
+    if name == "exp_c":
+        return data["X"].float() + data["Y"].float()
     if name == "vecadd":
         return data["A"] + data["B"]
     if name == "reread":
@@ -135,6 +144,7 @@ def call_args(name: str, data: dict):
         "exp_a": ("A", "B", "C"),
         "exp_a_small": ("A", "B", "C"),
         "exp_b": ("X", "W", "C"),
+        "exp_c": ("X", "Y", "Z"),
         "vecadd": ("A", "B", "C"),
         "reread": ("X", "C"),
         "rmsnorm": ("X", "Y", "W", "RSTD", "eps"),
@@ -279,6 +289,8 @@ def device(name: str, capacity: int | None, torch) -> dict:
             got = got.view(-1, meta["tile"])
         if name == "gemm":
             got = data["C"]
+        if name == "exp_c":
+            got = data["Z"]
         max_diff = float((got.float() - expected.float()).abs().max().item())
         scale = float(expected.float().abs().max().item()) or 1.0
         record["variants"][variant] = {
