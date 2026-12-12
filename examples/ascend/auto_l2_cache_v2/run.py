@@ -104,7 +104,8 @@ def reference(name: str, data: dict, meta: dict, torch):
     if name == "exp_a":
         tile, a_tiles, tiles = meta["tile"], meta["a_tiles"], meta["tiles"]
         a_view = data["A"].view(a_tiles, tile)
-        return a_view[-1] * 1e-3 + 1e-6 * data["B"].double().sum().float() + 1e-3 * a_view.double().sum(0).float()
+        b_view = data["B"].view(tiles, tile)
+        return a_view[-1] * 1e-3 + 1e-6 * b_view.double().sum(0).float() + 1e-3 * a_view.double().sum(0).float()
     if name == "exp_a_small":
         tile, tiles = meta["tile"], meta["tiles"]
         return 2 * data["A"] + 1e-3 * data["B"].view(tiles, tile).double().sum(0).float()
