@@ -28,14 +28,19 @@ import tilelang
 import tilelang.ascend.language as T
 
 ARCH = "dav-3510"
+PROFILE_TAG = "vec"
 OUT = Path("l2_mode_manual_out")
 M = 8192
 N = 8192
 BLOCKS = 64
 TILE_ROWS = 1
 NUM_STAGES = 2
-# UB->GM keeps the path default in both variants, so only the loads differ.
-STORE_MODE = 4
+CUBE_M = 8192
+CUBE_N = 8192
+CUBE_K = 8192
+# UB->GM keeps its path default (NOTALLOC_CLEAN, 4) and L0C->GM keeps its path
+# default (NORMAL_FIRST_VICTIM, 0) in both variants, so only the loads differ.
+STORE_MODE = {"vec": 4, "cube": 0}
 
 # name -> (label, load mode, AscendC enumerator)
 VARIANTS = {
@@ -90,6 +95,54 @@ def build(load_mode: int):
     return main
 
 
+def build_cube(load_mode: int, store_mode: int = 0):
+    """C = X @ W^T through the Cube path, every l2_cache_ctrl written by hand.
+
+    The GM->L1 loads take the load mode under test; the L0C->GM store keeps
+    NORMAL_FIRST_VICTIM (0), which is that path's default and does allocate in
+    L2 -- the store therefore pollutes L2 in both variants, which is what makes
+    the load bypass observable.
+    """
+    tile_m, tile_n, tile_k = 128, 128, 64
+    m_tiles, n_tiles, k_tiles = CUBE_M // tile_m, CUBE_N // tile_n, CUBE_K // tile_k
+    out_tiles = m_tiles * n_tiles
+    tiles_per_block = out_tiles // BLOCKS
+
+    @T.prim_func
+    def main(
+        X: T.Tensor((CUBE_M, CUBE_K), "bfloat16"),
+        W: T.Tensor((CUBE_N, CUBE_K), "bfloat16"),
+        C: T.Tensor((CUBE_M, CUBE_N), "float32"),
+    ):
+        with T.Kernel(BLOCKS) as bx:
+            res = T.alloc_l0c((tile_m, tile_n), "float32")
+            x_l1 = T.alloc_l1((tile_m, tile_k), "bfloat16")
+            w_l1 = T.alloc_l1((tile_n, tile_k), "bfloat16")
+            for t in T.serial(tiles_per_block):
+                tile_idx = t * BLOCKS + bx
+                m_tile = tile_idx // n_tiles
+                n_tile = tile_idx % n_tiles
+                for kt in T.serial(k_tiles):
+                    T.copy(
+                        X[m_tile * tile_m : (m_tile + 1) * tile_m, kt * tile_k : (kt + 1) * tile_k],
+                        x_l1,
+                        l2_cache_ctrl=load_mode,
+                    )
+                    T.copy(
+                        W[n_tile * tile_n : (n_tile + 1) * tile_n, kt * tile_k : (kt + 1) * tile_k],
+                        w_l1,
+                        l2_cache_ctrl=load_mode,
+                    )
+                    T.gemm(x_l1, w_l1, res, transpose_B=True, clear_accum=kt == 0)
+                T.copy(
+                    res,
+                    C[m_tile * tile_m : (m_tile + 1) * tile_m, n_tile * tile_n : (n_tile + 1) * tile_n],
+                    l2_cache_ctrl=store_mode,
+                )
+
+    return main
+
+
 def operands(source: str) -> dict:
     """The L2 mode operand of every generated DMA call."""
     import re
@@ -103,7 +156,7 @@ def profile(kernel, args, torch, torch_npu, metric_name: str, counters, steps: i
     import csv
     import shutil
 
-    trace_dir = OUT / "pmu" / f"{metric_name}"
+    trace_dir = OUT / "pmu" / f"{PROFILE_TAG}_{metric_name}"
     shutil.rmtree(trace_dir, ignore_errors=True)
     trace_dir.mkdir(parents=True, exist_ok=True)
     scratch = torch.ones((256 << 20) // 4, dtype=torch.int32, device="npu")
@@ -166,7 +219,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rounds", type=int, default=21)
     parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument("--case", choices=("vec", "cube"), default="vec")
     args = parser.parse_args()
+    global PROFILE_TAG
+    PROFILE_TAG = args.case
     OUT.mkdir(parents=True, exist_ok=True)
 
     import torch
@@ -176,32 +232,46 @@ def main() -> int:
         raise SystemExit("no NPU visible")
     tilelang.disable_cache()
 
-    x = torch.randn(M, N, device="npu").to(torch.float16)
-    y = torch.randn(M, N, device="npu").to(torch.float16)
-    z = torch.zeros(M, N, device="npu", dtype=torch.float16)
-    expected = (x.float() + y.float())
+    if args.case == "vec":
+        tensors = (
+            torch.randn(M, N, device="npu").to(torch.float16),
+            torch.randn(M, N, device="npu").to(torch.float16),
+            torch.zeros(M, N, device="npu", dtype=torch.float16),
+        )
+        expected = tensors[0].float() + tensors[1].float()
+        make = lambda mode: build(mode)  # noqa: E731
+        shape = [M, N]
+    else:
+        tensors = (
+            torch.randn(CUBE_M, CUBE_K, device="npu").to(torch.bfloat16),
+            torch.randn(CUBE_N, CUBE_K, device="npu").to(torch.bfloat16),
+            torch.zeros(CUBE_M, CUBE_N, device="npu", dtype=torch.float32),
+        )
+        expected = tensors[0].float() @ tensors[1].float().T
+        make = lambda mode: build_cube(mode, STORE_MODE["cube"])  # noqa: E731
+        shape = [CUBE_M, CUBE_N, CUBE_K]
 
-    record = {"shape": [M, N], "blocks": BLOCKS, "tile_rows": TILE_ROWS, "rounds": args.rounds, "variants": {}}
+    record = {"case": args.case, "shape": shape, "blocks": BLOCKS, "rounds": args.rounds, "variants": {}}
     kernels = {}
     for name, (label, mode, enumerator) in VARIANTS.items():
-        kernel = tilelang.compile(build(mode), out_idx=None, target="ascend")  # pass stays disabled
+        kernel = tilelang.compile(make(mode), out_idx=None, target="ascend")  # pass stays disabled
         source = kernel.get_kernel_source()
-        (args.out / f"kernel_{name}.asc").write_text(source, encoding="utf-8")
-        kernel(x, y, z)
+        (args.out / f"kernel_{args.case}_{name}.asc").write_text(source, encoding="utf-8")
+        kernel(*tensors)
         torch.npu.synchronize()
-        diff = float((z.float() - expected).abs().max().item())
+        diff = float((tensors[2].float() - expected).abs().max().item())
         record["variants"][name] = {
             "label": label,
             "load_mode": mode,
             "enumerator": enumerator,
             "operands": operands(source),
-            "source": str(args.out / f"kernel_{name}.asc"),
+            "source": str(args.out / f"kernel_{args.case}_{name}.asc"),
             "max_abs_diff": diff,
         }
         kernels[name] = kernel
         print(f"[{name}] {label} ({enumerator})")
         print(f"    DMA mode operands: {record['variants'][name]['operands']}")
-        print(f"    max |Z - (X+Y)| = {diff:.3e}")
+        print(f"    max |out - reference| = {diff:.3e}")
 
     # ---- timing: random alternation ----------------------------------------
     rows = {name: [] for name in kernels}
@@ -209,7 +279,7 @@ def main() -> int:
     for _ in range(args.rounds):
         random.shuffle(order)
         for name in order:
-            rows[name].append(time_ms(lambda kernel=kernels[name]: kernel(x, y, z)))
+            rows[name].append(time_ms(lambda kernel=kernels[name]: kernel(*tensors)))
     for name, samples in rows.items():
         record["variants"][name]["samples_ms"] = samples
         record["variants"][name]["median_ms"] = statistics.median(samples)
@@ -222,8 +292,8 @@ def main() -> int:
 
     # ---- counters ----------------------------------------------------------
     for name, kernel in kernels.items():
-        record["variants"][name]["ai_core"] = profile(kernel, (x, y, z), torch, torch_npu, "PipeUtilization", PIPE_COUNTERS)
-        record["variants"][name]["l2"] = profile(kernel, (x, y, z), torch, torch_npu, "L2Cache", L2_COUNTERS)
+        record["variants"][name]["ai_core"] = profile(kernel, tensors, torch, torch_npu, "PipeUtilization", PIPE_COUNTERS)
+        record["variants"][name]["l2"] = profile(kernel, tensors, torch, torch_npu, "L2Cache", L2_COUNTERS)
 
     # ---- report ------------------------------------------------------------
     print("\n== 表1 AI Core 性能指标 ==")
@@ -256,7 +326,7 @@ def main() -> int:
         print(f"[{name}] median={v['median_ms']:.4f} ms  min={v['min_ms']:.4f}  max={v['max_ms']:.4f}  "
               f"stdev={v['stdev_ms']:.4f}  Δ vs fv={v['vs_fv_pct']:+.3f}%")
 
-    (args.out / "result.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
+    (args.out / f"result_{args.case}.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
     return 0
 
 
