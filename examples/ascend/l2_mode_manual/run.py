@@ -1,19 +1,18 @@
-"""Manual l2_cache_mode A/B on a streaming half matrix add.
+"""Manual l2_cache_mode A/B on a streaming add and on a Cube GEMM.
 
-The operator is the same shape as the AutoL2Cache exp_c case -- two [8192, 8192]
-half matrices, Z = X + Y, split over 64 AIV cores with Ping-Pong double buffering --
-but every ``l2_cache_ctrl`` is written by hand, so the AutoL2Cache pass is not
-involved at all (``tl.enable_auto_l2_cache`` stays unset). The only difference
-between the two variants is the load mode:
+Every ``l2_cache_ctrl`` of both operators is written by hand, so the AutoL2Cache
+pass is not involved at all (``tl.enable_auto_l2_cache`` stays unset). Each
+variant names a load mode and a store mode:
 
-    fv    asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM (0)
-    keep  asc_load_l2_cache_mode::NOTALLOC_KEEP       (4)
+    python examples/ascend/l2_mode_manual/run.py --case vec  --rounds 21
+    python examples/ascend/l2_mode_manual/run.py --case cube --rounds 21
 
-The script compiles both, writes the generated AscendC out, prints the DMA mode
-operands side by side, checks the result against a reference, and then times and
-profiles the two variants with randomly alternating rounds.
-
-    python examples/ascend/l2_mode_manual/run.py --rounds 21
+``vec``  Z = X + Y on two [8192, 8192] half matrices, 64 AIV cores, Ping-Pong
+         double buffering. The store is UB->GM, whose path default is
+         NOTALLOC_CLEAN (4), so it never allocates in L2.
+``cube`` C = X @ W^T on [8192, 8192] bf16 matrices, 64 blocks. The store is
+         L0C->GM, whose path default is NORMAL_FIRST_VICTIM (0) and therefore
+         does allocate in L2 -- the thrash-prone baseline.
 """
 
 from __future__ import annotations
@@ -28,8 +27,9 @@ import tilelang
 import tilelang.ascend.language as T
 
 ARCH = "dav-3510"
-PROFILE_TAG = "vec"
 OUT = Path("l2_mode_manual_out")
+PROFILE_TAG = "vec"
+
 M = 8192
 N = 8192
 BLOCKS = 64
@@ -38,69 +38,72 @@ NUM_STAGES = 2
 CUBE_M = 8192
 CUBE_N = 8192
 CUBE_K = 8192
-# UB->GM keeps its path default (NOTALLOC_CLEAN, 4) and L0C->GM keeps its path
-# default (NORMAL_FIRST_VICTIM, 0) in both variants, so only the loads differ.
-STORE_MODE = {"vec": 4, "cube": 0}
 
-# name -> (label, load mode, AscendC enumerator)
+LOAD_ENUM = {0: "asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM", 4: "asc_load_l2_cache_mode::NOTALLOC_KEEP"}
+STORE_ENUM = {0: "asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM", 4: "asc_store_l2_cache_mode::NOTALLOC_CLEAN"}
+
+# case -> name -> (label, load mode, store mode). The first entry is the baseline.
 VARIANTS = {
-    "fv": ("NORMAL_FIRST_VICTIM", 0, "asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM"),
-    "keep": ("NOTALLOC_KEEP", 4, "asc_load_l2_cache_mode::NOTALLOC_KEEP"),
+    "vec": {
+        "fv": ("load NORMAL_FIRST_VICTIM / store NOTALLOC_CLEAN", 0, 4),
+        "keep": ("load NOTALLOC_KEEP / store NOTALLOC_CLEAN", 4, 4),
+    },
+    "cube": {
+        "fv": ("load NORMAL_FIRST_VICTIM / store NORMAL_FIRST_VICTIM", 0, 0),
+        "keep": ("load NOTALLOC_KEEP / store NORMAL_FIRST_VICTIM", 4, 0),
+        "best": ("load NORMAL_FIRST_VICTIM / store NOTALLOC_CLEAN", 0, 4),
+    },
 }
 
 AI_CORE_FIELDS = (
-    ("Task Duration(us)", "任务总时间（算子执行时间以该参数为准）"),
-    ("aiv_total_cycles", "Task 执行总 cycle 数"),
-    ("aiv_mte2_time(us)", "MTE2（GM → AI Core 搬运）耗时"),
-    ("aiv_mte2_ratio", "MTE2 cycle 占 total cycle 比例"),
-    ("aiv_mte3_time(us)", "MTE3（UB → GM 搬运）耗时"),
-    ("aiv_mte3_ratio", "MTE3 cycle 占 total cycle 比例"),
-    ("aiv_vec_time(us)", "vec（向量运算）耗时"),
-    ("aiv_vec_ratio", "vec cycle 占 total cycle 比例"),
+    ("Task Duration(us)", "task total time (authoritative)"),
+    ("aiv_total_cycles", "total cycles (AIV)"),
+    ("aiv_mte2_time(us)", "MTE2 GM->core time"),
+    ("aiv_mte2_ratio", "MTE2 cycle ratio"),
+    ("aiv_mte3_time(us)", "MTE3 UB->GM time"),
+    ("aiv_mte3_ratio", "MTE3 cycle ratio"),
+    ("aiv_vec_time(us)", "vec compute time"),
+    ("aiv_vec_ratio", "vec cycle ratio"),
 )
 L2_FIELDS = (
-    ("Task Duration(us)", "任务总时间"),
-    ("aiv_total_cycles", "Task 执行总 cycle 数"),
-    ("aiv_write_local_l2_hit", "写 Cache 命中次数（对应指南 aiv_write_cache_hit）"),
-    ("aiv_write_local_l2_miss", "写 Cache 缺失次数（对应指南 aiv_write_cache_miss_allocate）"),
-    ("aiv_read_local_l2_hit", "读 Cache 命中次数"),
-    ("aiv_read_local_l2_miss", "读 Cache 缺失次数"),
-    ("aiv_read_local_l2_victim", "读 Cache 未命中并触发换出的次数"),
+    ("Task Duration(us)", "task total time"),
+    ("aiv_total_cycles", "total cycles (AIV)"),
+    ("aiv_write_local_l2_hit", "write cache hit"),
+    ("aiv_write_local_l2_miss", "write miss, reallocate"),
+    ("aiv_read_local_l2_hit", "read cache hit"),
+    ("aiv_read_local_l2_miss", "read cache miss"),
+    ("aiv_read_local_l2_victim", "read miss that evicts"),
 )
-# The Cube path reports on the AIC counters; the vector path on the AIV ones.
 AI_CORE_FIELDS_CUBE = (
-    ("Task Duration(us)", "任务总时间（算子执行时间以该参数为准）"),
-    ("aic_total_cycles", "Task 执行总 cycle 数（Cube）"),
-    ("aic_mte1_time(us)", "MTE1（L1 → L0 搬运）耗时"),
-    ("aic_mte1_ratio", "MTE1 cycle 占比"),
-    ("aic_mte2_time(us)", "MTE2（GM → L1 搬运）耗时"),
-    ("aic_mte2_ratio", "MTE2 cycle 占比"),
-    ("aic_mte3_time(us)", "MTE3 耗时（Cube 路径上写回走 fixpipe，这里恒为 0）"),
-    ("aic_mte3_ratio", "MTE3 cycle 占比"),
-    ("aic_fixpipe_time(us)", "fixpipe（L0C → GM 写回）耗时"),
-    ("aic_fixpipe_ratio", "fixpipe cycle 占比"),
-    ("aic_mac_time(us)", "mac（矩阵乘）耗时"),
-    ("aic_mac_ratio", "mac cycle 占比"),
+    ("Task Duration(us)", "task total time (authoritative)"),
+    ("aic_total_cycles", "total cycles (Cube)"),
+    ("aic_mte1_time(us)", "MTE1 L1->L0 time"),
+    ("aic_mte1_ratio", "MTE1 cycle ratio"),
+    ("aic_mte2_time(us)", "MTE2 GM->L1 time"),
+    ("aic_mte2_ratio", "MTE2 cycle ratio"),
+    ("aic_mte3_time(us)", "MTE3 time (0 on Cube: write-back is fixpipe)"),
+    ("aic_mte3_ratio", "MTE3 cycle ratio"),
+    ("aic_fixpipe_time(us)", "fixpipe L0C->GM write-back time"),
+    ("aic_fixpipe_ratio", "fixpipe cycle ratio"),
+    ("aic_mac_time(us)", "mac (matmul) time"),
+    ("aic_mac_ratio", "mac cycle ratio"),
 )
 L2_FIELDS_CUBE = (
-    ("Task Duration(us)", "任务总时间"),
-    ("aic_total_cycles", "Task 执行总 cycle 数（Cube）"),
-    ("aic_write_local_l2_hit", "写 Cache 命中次数"),
-    ("aic_write_local_l2_miss", "写 Cache 缺失后重新分配次数"),
-    ("aic_read_local_l2_hit", "读 Cache 命中次数"),
-    ("aic_read_local_l2_miss", "读 Cache 缺失次数"),
-    ("aic_read_local_l2_victim", "读 Cache 未命中并触发换出的次数"),
+    ("Task Duration(us)", "task total time"),
+    ("aic_total_cycles", "total cycles (Cube)"),
+    ("aic_write_local_l2_hit", "write cache hit"),
+    ("aic_write_local_l2_miss", "write miss, reallocate"),
+    ("aic_read_local_l2_hit", "read cache hit"),
+    ("aic_read_local_l2_miss", "read cache miss"),
+    ("aic_read_local_l2_victim", "read miss that evicts"),
 )
-FIELDS = {
-    "vec": (AI_CORE_FIELDS, L2_FIELDS),
-    "cube": (AI_CORE_FIELDS_CUBE, L2_FIELDS_CUBE),
-}
-L2_COUNTERS = tuple(name for name, _ in L2_FIELDS) + tuple(name for name, _ in L2_FIELDS_CUBE)
+FIELDS = {"vec": (AI_CORE_FIELDS, L2_FIELDS), "cube": (AI_CORE_FIELDS_CUBE, L2_FIELDS_CUBE)}
 PIPE_COUNTERS = tuple(name for name, _ in AI_CORE_FIELDS) + tuple(name for name, _ in AI_CORE_FIELDS_CUBE)
+L2_COUNTERS = tuple(name for name, _ in L2_FIELDS) + tuple(name for name, _ in L2_FIELDS_CUBE)
 
 
-def build(load_mode: int):
-    """Z = X + Y with every l2_cache_ctrl written by hand."""
+def build(load_mode: int, store_mode: int = 4):
+    """Z = X + Y on the vector path, every l2_cache_ctrl written by hand."""
     rows_per_block = M // BLOCKS
     iterations = rows_per_block // TILE_ROWS
 
@@ -118,23 +121,16 @@ def build(load_mode: int):
                 with T.SimtVF(threads=2048):
                     for i, j in T.Parallel(TILE_ROWS, N):
                         z_ub[i, j] = x_ub[i, j] + y_ub[i, j]
-                T.copy(z_ub, Z[row : row + TILE_ROWS, :], l2_cache_ctrl=STORE_MODE)
+                T.copy(z_ub, Z[row : row + TILE_ROWS, :], l2_cache_ctrl=store_mode)
 
     return main
 
 
 def build_cube(load_mode: int, store_mode: int = 0):
-    """C = X @ W^T through the Cube path, every l2_cache_ctrl written by hand.
-
-    The GM->L1 loads take the load mode under test; the L0C->GM store keeps
-    NORMAL_FIRST_VICTIM (0), which is that path's default and does allocate in
-    L2 -- the store therefore pollutes L2 in both variants, which is what makes
-    the load bypass observable.
-    """
+    """C = X @ W^T on the Cube path, every l2_cache_ctrl written by hand."""
     tile_m, tile_n, tile_k = 128, 128, 64
     m_tiles, n_tiles, k_tiles = CUBE_M // tile_m, CUBE_N // tile_n, CUBE_K // tile_k
-    out_tiles = m_tiles * n_tiles
-    tiles_per_block = out_tiles // BLOCKS
+    tiles_per_block = (m_tiles * n_tiles) // BLOCKS
 
     @T.prim_func
     def main(
@@ -243,13 +239,20 @@ def time_ms(fn) -> float:
     raise RuntimeError("no timing backend worked")
 
 
+def _fmt(value) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.3f}" if abs(value) < 1e6 else f"{value:.0f}"
+
+
 def main() -> int:
+    global PROFILE_TAG
+
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rounds", type=int, default=21)
     parser.add_argument("--out", type=Path, default=OUT)
     parser.add_argument("--case", choices=("vec", "cube"), default="vec")
     args = parser.parse_args()
-    global PROFILE_TAG
     PROFILE_TAG = args.case
     OUT.mkdir(parents=True, exist_ok=True)
 
@@ -267,7 +270,7 @@ def main() -> int:
             torch.zeros(M, N, device="npu", dtype=torch.float16),
         )
         expected = tensors[0].float() + tensors[1].float()
-        make = lambda mode: build(mode)  # noqa: E731
+        make = lambda load, store: build(load, store)  # noqa: E731
         shape = [M, N]
     else:
         tensors = (
@@ -276,13 +279,14 @@ def main() -> int:
             torch.zeros(CUBE_M, CUBE_N, device="npu", dtype=torch.float32),
         )
         expected = tensors[0].float() @ tensors[1].float().T
-        make = lambda mode: build_cube(mode, STORE_MODE["cube"])  # noqa: E731
+        make = lambda load, store: build_cube(load, store)  # noqa: E731
         shape = [CUBE_M, CUBE_N, CUBE_K]
 
     record = {"case": args.case, "shape": shape, "blocks": BLOCKS, "rounds": args.rounds, "variants": {}}
     kernels = {}
-    for name, (label, mode, enumerator) in VARIANTS.items():
-        kernel = tilelang.compile(make(mode), out_idx=None, target="ascend")  # pass stays disabled
+    variants = VARIANTS[args.case]
+    for name, (label, load_mode, store_mode) in variants.items():
+        kernel = tilelang.compile(make(load_mode, store_mode), out_idx=None, target="ascend")
         source = kernel.get_kernel_source()
         (args.out / f"kernel_{args.case}_{name}.asc").write_text(source, encoding="utf-8")
         kernel(*tensors)
@@ -290,14 +294,18 @@ def main() -> int:
         diff = float((tensors[2].float() - expected).abs().max().item())
         record["variants"][name] = {
             "label": label,
-            "load_mode": mode,
-            "enumerator": enumerator,
+            "load_mode": load_mode,
+            "store_mode": store_mode,
+            "load_enumerator": LOAD_ENUM[load_mode],
+            "store_enumerator": STORE_ENUM[store_mode],
             "operands": operands(source),
             "source": str(args.out / f"kernel_{args.case}_{name}.asc"),
             "max_abs_diff": diff,
         }
         kernels[name] = kernel
-        print(f"[{name}] {label} ({enumerator})")
+        print(f"[{name}] {label}")
+        print(f"    load  {LOAD_ENUM[load_mode]}")
+        print(f"    store {STORE_ENUM[store_mode]}")
         print(f"    DMA mode operands: {record['variants'][name]['operands']}")
         print(f"    max |out - reference| = {diff:.3e}")
 
@@ -308,15 +316,17 @@ def main() -> int:
         random.shuffle(order)
         for name in order:
             rows[name].append(time_ms(lambda kernel=kernels[name]: kernel(*tensors)))
+    base_name = next(iter(variants))
+    base = None
     for name, samples in rows.items():
         record["variants"][name]["samples_ms"] = samples
         record["variants"][name]["median_ms"] = statistics.median(samples)
         record["variants"][name]["min_ms"] = min(samples)
         record["variants"][name]["max_ms"] = max(samples)
         record["variants"][name]["stdev_ms"] = statistics.pstdev(samples) if len(samples) > 1 else 0.0
-    base = record["variants"]["fv"]["median_ms"]
+    base = record["variants"][base_name]["median_ms"]
     for name in record["variants"]:
-        record["variants"][name]["vs_fv_pct"] = round(100.0 * (record["variants"][name]["median_ms"] / base - 1.0), 3)
+        record["variants"][name]["vs_base_pct"] = round(100.0 * (record["variants"][name]["median_ms"] / base - 1.0), 3)
 
     # ---- counters ----------------------------------------------------------
     for name, kernel in kernels.items():
@@ -324,47 +334,41 @@ def main() -> int:
         record["variants"][name]["l2"] = profile(kernel, tensors, torch, torch_npu, "L2Cache", L2_COUNTERS)
 
     # ---- report ------------------------------------------------------------
+    names = list(variants)
     ai_fields, l2_fields = FIELDS[args.case]
     prefix = "aiv" if args.case == "vec" else "aic"
+    head = "".join(f"{n:>16}" for n in names)
 
-    print("\n== 表1 AI Core 性能指标 ==")
-    print(f"{'字段':<24}{'含义':<34}{'fv':>14}{'keep':>14}")
+    print("\n== Table 1: AI Core metrics ==")
+    print(f"{'field':<24}{'meaning':<46}{head}")
     for field, meaning in ai_fields:
-        a = record["variants"]["fv"]["ai_core"].get("medians", {}).get(field)
-        b = record["variants"]["keep"]["ai_core"].get("medians", {}).get(field)
-        print(f"{field:<24}{meaning:<34}{_fmt(a):>14}{_fmt(b):>14}")
+        cells = "".join(f"{_fmt(record['variants'][n]['ai_core'].get('medians', {}).get(field)):>16}" for n in names)
+        print(f"{field:<24}{meaning:<46}{cells}")
 
-    print("\n== 表2 L2 Cache 性能指标 ==")
-    print(f"{'字段':<30}{'含义':<44}{'fv':>14}{'keep':>14}")
+    print("\n== Table 2: L2 Cache metrics ==")
+    print(f"{'field':<30}{'meaning':<40}{head}")
     for field, meaning in l2_fields:
-        a = record["variants"]["fv"]["l2"].get("medians", {}).get(field)
-        b = record["variants"]["keep"]["l2"].get("medians", {}).get(field)
-        print(f"{field:<30}{meaning:<44}{_fmt(a):>14}{_fmt(b):>14}")
+        cells = "".join(f"{_fmt(record['variants'][n]['l2'].get('medians', {}).get(field)):>16}" for n in names)
+        print(f"{field:<30}{meaning:<40}{cells}")
 
-    for name in ("fv", "keep"):
+    for name in names:
         m = record["variants"][name]["l2"].get("medians", {})
         hit = m.get(f"{prefix}_read_local_l2_hit") or 0
         miss = m.get(f"{prefix}_read_local_l2_miss") or 0
         victim = m.get(f"{prefix}_read_local_l2_victim") or 0
         total = hit + miss + victim
         record["variants"][name]["l2_hit_ratio"] = hit / total if total else None
-        print(f"[{name}] L2 Cache 命中率 = {hit:.0f} / ({hit:.0f} + {miss:.0f} + {victim:.0f}) = "
+        print(f"[{name}] L2 hit rate = {hit:.0f} / ({hit:.0f} + {miss:.0f} + {victim:.0f}) = "
               f"{100.0 * hit / total if total else float('nan'):.4f}%")
 
-    print("\n== 计时（21 轮随机交替）==")
-    for name in ("fv", "keep"):
+    print(f"\n== timing ({args.rounds} rounds, random alternation) ==")
+    for name in names:
         v = record["variants"][name]
         print(f"[{name}] median={v['median_ms']:.4f} ms  min={v['min_ms']:.4f}  max={v['max_ms']:.4f}  "
-              f"stdev={v['stdev_ms']:.4f}  Δ vs fv={v['vs_fv_pct']:+.3f}%")
+              f"stdev={v['stdev_ms']:.4f}  vs {base_name}={v['vs_base_pct']:+.3f}%")
 
     (args.out / f"result_{args.case}.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
     return 0
-
-
-def _fmt(value) -> str:
-    if value is None:
-        return "n/a"
-    return f"{value:.3f}" if abs(value) < 1e6 else f"{value:.0f}"
 
 
 if __name__ == "__main__":
