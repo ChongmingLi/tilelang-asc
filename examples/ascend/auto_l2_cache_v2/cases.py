@@ -55,6 +55,36 @@ def exp_a(tile: int = 8192, a_tiles: int = 2048, stream_tiles: int = 4096):
     return main
 
 
+def exp_c(m: int = 8192, n: int = 8192, blocks: int = 64, tile_rows: int = 1, num_stages: int = 2):
+    """Z = X + Y on two [8192, 8192] half matrices, ping-pong pipelined.
+
+    The matrices are split evenly over ``blocks`` AIV cores, so each core owns
+    ``m // blocks`` rows. Inside a core the copies and the vector add are
+    pipelined with ``num_stages`` buffer versions, which is the Ping-Pong
+    double buffering: while one tile is computed, the next one is moved.
+    """
+    rows_per_block = m // blocks
+    iterations = rows_per_block // tile_rows
+
+    @T.prim_func
+    def main(X: T.Tensor((m, n), "float16"), Y: T.Tensor((m, n), "float16"), Z: T.Tensor((m, n), "float16")):
+        with T.Kernel(blocks) as bx:
+            x_ub = T.alloc_shared((tile_rows, n), "float16")
+            y_ub = T.alloc_shared((tile_rows, n), "float16")
+            z_ub = T.alloc_shared((tile_rows, n), "float16")
+            T.annotate_buffer_versions({x_ub: num_stages, y_ub: num_stages, z_ub: num_stages})
+            for step in T.Pipelined(iterations, num_stages=num_stages):
+                row = bx * rows_per_block + step * tile_rows
+                T.copy(X[row : row + tile_rows, :], x_ub)
+                T.copy(Y[row : row + tile_rows, :], y_ub)
+                with T.SimtVF(threads=2048):
+                    for i, j in T.Parallel(tile_rows, n):
+                        z_ub[i, j] = x_ub[i, j] + y_ub[i, j]
+                T.copy(z_ub, Z[row : row + tile_rows, :])
+
+    return main
+
+
 def exp_b(tile: int = 8192, blocks: int = 8, iters: int = 4096):
     """A parameter every block reads, next to a private stream.
 
