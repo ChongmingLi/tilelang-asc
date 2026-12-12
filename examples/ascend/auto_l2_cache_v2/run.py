@@ -307,17 +307,53 @@ def device(name: str, capacity: int | None, torch) -> dict:
 # ---------------------------------------------------------------------------
 
 
-COUNTERS = (
+# Two profiler passes are needed for the full metric set: AiCMetrics.L2Cache
+# exports the L2 hit/miss/victim counters, AiCMetrics.PipeUtilization exports the
+# MTE2 / MTE3 / vec / scalar time and ratio breakdown. Task Duration(us) is the
+# authoritative kernel time.
+COMMON_COUNTERS = (
+    "Duration(us)",
+    "Task Duration(us)",
+    "aiv_time(us)",
+    "aicore_time(us)",
+    "aiv_total_cycles",
+    "aic_total_cycles",
+)
+L2_COUNTERS = COMMON_COUNTERS + (
     "aiv_read_local_l2_hit",
     "aiv_read_local_l2_miss",
     "aiv_read_local_l2_victim",
     "aiv_write_local_l2_hit",
     "aiv_write_local_l2_miss",
     "aiv_write_local_l2_victim",
-    "aiv_time(us)",
-    "aicore_time(us)",
+    "aic_read_local_l2_hit",
+    "aic_read_local_l2_miss",
+    "aic_read_local_l2_victim",
+    "aic_write_local_l2_hit",
+    "aic_write_local_l2_miss",
+    "aic_write_local_l2_victim",
 )
-
+PIPE_COUNTERS = COMMON_COUNTERS + (
+    "aiv_mte2_time(us)",
+    "aiv_mte2_ratio",
+    "aiv_mte3_time(us)",
+    "aiv_mte3_ratio",
+    "aiv_vec_time(us)",
+    "aiv_vec_ratio",
+    "aiv_scalar_time(us)",
+    "aiv_scalar_ratio",
+    "aic_mte1_time(us)",
+    "aic_mte1_ratio",
+    "aic_mte2_time(us)",
+    "aic_mte2_ratio",
+    "aic_mte3_time(us)",
+    "aic_mte3_ratio",
+    "aic_mac_time(us)",
+    "aic_mac_ratio",
+    "aiv_icache_miss_rate",
+    "aic_icache_miss_rate",
+    "cube_utilization(%)",
+)
 
 def time_ms(fn, torch) -> float:
     from tilelang.profiler import do_bench
@@ -330,11 +366,12 @@ def time_ms(fn, torch) -> float:
     raise RuntimeError("no timing backend worked")
 
 
-def l2_counters(kernel, args, torch, torch_npu, steps: int = 3) -> dict:
+def profile_counters(kernel, args, torch, torch_npu, metric_name: str, counters, steps: int = 3) -> dict:
+    """Profile ``steps`` cold launches and return every raw row plus medians."""
     import csv
     import shutil
 
-    trace_dir = Path("auto_l2_cache_v2_out") / "pmu" / f"{id(kernel)}"
+    trace_dir = Path("auto_l2_cache_v2_out") / "pmu" / f"{id(kernel)}_{metric_name}"
     shutil.rmtree(trace_dir, ignore_errors=True)
     trace_dir.mkdir(parents=True, exist_ok=True)
     scratch = torch.ones((256 << 20) // 4, dtype=torch.int32, device="npu")
@@ -348,7 +385,7 @@ def l2_counters(kernel, args, torch, torch_npu, steps: int = 3) -> dict:
         on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(trace_dir)),
         experimental_config=torch_npu.profiler._ExperimentalConfig(
             profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
-            aic_metrics=torch_npu.profiler.AiCMetrics.L2Cache,
+            aic_metrics=getattr(torch_npu.profiler.AiCMetrics, metric_name),
             l2_cache=True,
             data_simplification=False,
         ),
@@ -372,18 +409,39 @@ def l2_counters(kernel, args, torch, torch_npu, steps: int = 3) -> dict:
         with path.open(encoding="utf-8", errors="replace") as handle:
             for row in csv.DictReader(handle):
                 if str(row.get("Name") or row.get("Op Name") or "") == "main_kernel":
-                    launches.append({key: number(row.get(key)) for key in COUNTERS})
+                    launches.append({key: number(row.get(key)) for key in counters})
     if not launches:
         return {"error": "no main_kernel rows in the profiler output"}
-    medians = {key: statistics.median([row[key] for row in launches if row.get(key) is not None]) for key in COUNTERS}
-    read_total = sum(medians[key] or 0 for key in ("aiv_read_local_l2_hit", "aiv_read_local_l2_miss", "aiv_read_local_l2_victim"))
-    return {
-        "medians": medians,
-        "read_accesses": read_total,
-        "read_miss_ratio": (medians["aiv_read_local_l2_miss"] / read_total) if read_total else None,
-        "read_victim_ratio": (medians["aiv_read_local_l2_victim"] / read_total) if read_total else None,
-    }
+    medians = {}
+    for key in counters:
+        values = [row[key] for row in launches if row.get(key) is not None]
+        medians[key] = statistics.median(values) if values else None
+    return {"launches": launches, "medians": medians}
 
+
+def l2_counters(kernel, args, torch, torch_npu, steps: int = 3) -> dict:
+    """L2 hit/miss/victim counters with the hit rate the field guide defines."""
+    result = profile_counters(kernel, args, torch, torch_npu, "L2Cache", L2_COUNTERS, steps)
+    if "error" in result:
+        return result
+    medians = result["medians"]
+    read_total = sum(medians.get(key) or 0 for key in ("aiv_read_local_l2_hit", "aiv_read_local_l2_miss", "aiv_read_local_l2_victim"))
+    write_total = sum(medians.get(key) or 0 for key in ("aiv_write_local_l2_hit", "aiv_write_local_l2_miss", "aiv_write_local_l2_victim"))
+    result["derived"] = {
+        "read_accesses": read_total,
+        # L2 hit rate = hit / (hit + miss + victim)
+        "read_hit_ratio": (medians.get("aiv_read_local_l2_hit") or 0) / read_total if read_total else None,
+        "read_miss_ratio": (medians.get("aiv_read_local_l2_miss") or 0) / read_total if read_total else None,
+        "read_victim_ratio": (medians.get("aiv_read_local_l2_victim") or 0) / read_total if read_total else None,
+        "write_accesses": write_total,
+        "write_hit_ratio": (medians.get("aiv_write_local_l2_hit") or 0) / write_total if write_total else None,
+    }
+    return result
+
+
+def pipe_counters(kernel, args, torch, torch_npu, steps: int = 3) -> dict:
+    """MTE2 / MTE3 / vec / scalar time and cycle ratio breakdown."""
+    return profile_counters(kernel, args, torch, torch_npu, "PipeUtilization", PIPE_COUNTERS, steps)
 
 def bench(name: str, capacity: int | None, rounds: int, torch, torch_npu) -> dict:
     data, meta = tensors(name, torch)
@@ -404,6 +462,7 @@ def bench(name: str, capacity: int | None, rounds: int, torch, torch_npu) -> dic
             "max_ms": max(samples),
             "stdev_ms": statistics.pstdev(samples) if len(samples) > 1 else 0.0,
             "l2": l2_counters(kernels[variant], args, torch, torch_npu),
+            "pipe": pipe_counters(kernels[variant], args, torch, torch_npu),
         }
     off = record["variants"]["off"]["median_ms"]
     record["on_vs_off_pct"] = round(100.0 * (record["variants"]["on"]["median_ms"] / off - 1.0), 3)
