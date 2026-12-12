@@ -284,13 +284,9 @@ def device(name: str, capacity: int | None, torch) -> dict:
         kernel(*args)
         torch.npu.synchronize()
         source = kernel.get_kernel_source()
-        got = data["C"] if name != "rmsnorm" else data["Y"]
+        got = data[{"rmsnorm": "Y", "exp_c": "Z"}.get(name, "C")]
         if name == "exp_b":
             got = got.view(-1, meta["tile"])
-        if name == "gemm":
-            got = data["C"]
-        if name == "exp_c":
-            got = data["Z"]
         max_diff = float((got.float() - expected.float()).abs().max().item())
         scale = float(expected.float().abs().max().item()) or 1.0
         record["variants"][variant] = {
