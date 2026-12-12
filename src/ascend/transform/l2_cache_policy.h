@@ -105,6 +105,7 @@ struct PolicyInput {
    */
   int64_t retention_interval_bytes = -1;
 };
+
 /*! \brief Policy verdict for one site. */
 struct PolicyDecision {
   DecisionSource source = DecisionSource::kDefault;
