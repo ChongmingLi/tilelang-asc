@@ -35,6 +35,15 @@ ARCH = cases.ARCH
 ENABLE = "tl.enable_auto_l2_cache"
 VERBOSE = "tl.auto_l2_cache_verbose"
 CAPACITY = "tl.l2_cache_size_bytes"
+GATE = "tl.l2_cache_pressure_gate"
+# off  : pass disabled
+# gate : the pre-2026-12 policy, which also required the per-block pressure
+# new  : the current policy, which bypasses every proven one-pass load
+POLICIES = {
+    "off": {},
+    "gate": {ENABLE: True, GATE: True},
+    "new": {ENABLE: True},
+}
 USER_KEY = "l2_cache_ctrl"
 PASS_NAME = "tl.AutoL2Cache"
 LOAD_MODE = re.compile(r"static_cast<asc_load_l2_cache_mode>\((\d+)\)")
@@ -263,24 +272,24 @@ def device_binary(source: str) -> dict:
     return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
-def compile_variant(name: str, enable: bool, capacity: int | None):
+def compile_variant(name: str, policy: str, capacity: int | None):
     import tilelang
 
     func = cases.CASES[name][0]()
-    config = {ENABLE: True} if enable else {}
+    config = dict(POLICIES[policy])
     if capacity is not None:
         config[CAPACITY] = capacity
     kernel = tilelang.compile(func, out_idx=None, target="ascend", pass_configs=config)
     return kernel
 
 
-def device(name: str, capacity: int | None, torch) -> dict:
+def device(name: str, capacity: int | None, torch, policies=("off", "gate", "new")) -> dict:
     data, meta = tensors(name, torch)
     args = call_args(name, data)
     expected = reference(name, data, meta, torch)
-    record = {"case": name, "capacity": capacity, "variants": {}}
-    for variant, enable in (("off", False), ("on", True)):
-        kernel = compile_variant(name, enable, capacity)
+    record = {"case": name, "capacity": capacity, "policies": list(policies), "variants": {}}
+    for variant in policies:
+        kernel = compile_variant(name, variant, capacity)
         kernel(*args)
         torch.npu.synchronize()
         source = kernel.get_kernel_source()
@@ -295,9 +304,17 @@ def device(name: str, capacity: int | None, torch) -> dict:
             "max_abs_diff": max_diff,
             "relative_diff": max_diff / scale,
         }
-    off, on = record["variants"]["off"], record["variants"]["on"]
-    record["modes_changed"] = off["source_modes"] != on["source_modes"]
-    record["elf_changed"] = off["elf"]["sha256"] != on["elf"]["sha256"]
+    off = record["variants"]["off"]
+    record["modes_changed"] = {
+        variant: off["source_modes"] != stats["source_modes"]
+        for variant, stats in record["variants"].items()
+        if variant != "off"
+    }
+    record["elf_changed"] = {
+        variant: off["elf"]["sha256"] != stats["elf"]["sha256"]
+        for variant, stats in record["variants"].items()
+        if variant != "off"
+    }
     record["numerics_ok"] = all(v["relative_diff"] < 2e-2 for v in record["variants"].values())
     return record
 
@@ -443,17 +460,17 @@ def pipe_counters(kernel, args, torch, torch_npu, steps: int = 3) -> dict:
     """MTE2 / MTE3 / vec / scalar time and cycle ratio breakdown."""
     return profile_counters(kernel, args, torch, torch_npu, "PipeUtilization", PIPE_COUNTERS, steps)
 
-def bench(name: str, capacity: int | None, rounds: int, torch, torch_npu) -> dict:
+def bench(name: str, capacity: int | None, rounds: int, torch, torch_npu, policies=("off", "gate", "new")) -> dict:
     data, meta = tensors(name, torch)
     args = call_args(name, data)
-    kernels = {variant: compile_variant(name, enable, capacity) for variant, enable in (("off", False), ("on", True))}
+    kernels = {variant: compile_variant(name, variant, capacity) for variant in policies}
     rows = {variant: [] for variant in kernels}
     order = list(kernels)
     for _ in range(rounds):
         random.shuffle(order)
         for variant in order:
             rows[variant].append(time_ms(lambda kernel=kernels[variant]: kernel(*args), torch))
-    record = {"case": name, "capacity": capacity, "rounds": rounds, "variants": {}}
+    record = {"case": name, "capacity": capacity, "rounds": rounds, "policies": list(policies), "variants": {}}
     for variant, samples in rows.items():
         record["variants"][variant] = {
             "samples_ms": samples,
@@ -465,7 +482,11 @@ def bench(name: str, capacity: int | None, rounds: int, torch, torch_npu) -> dic
             "pipe": pipe_counters(kernels[variant], args, torch, torch_npu),
         }
     off = record["variants"]["off"]["median_ms"]
-    record["on_vs_off_pct"] = round(100.0 * (record["variants"]["on"]["median_ms"] / off - 1.0), 3)
+    record["vs_off_pct"] = {
+        variant: round(100.0 * (stats["median_ms"] / off - 1.0), 3)
+        for variant, stats in record["variants"].items()
+        if variant != "off"
+    }
     return record
 
 
@@ -480,6 +501,7 @@ def main() -> int:
     parser.add_argument("--case", default="exp_a")
     parser.add_argument("--capacity", type=int, default=None, help="tl.l2_cache_size_bytes override")
     parser.add_argument("--rounds", type=int, default=21)
+    parser.add_argument("--policies", default="off,gate,new")
     parser.add_argument("--out", type=Path, default=Path("auto_l2_cache_v2_out"))
     args = parser.parse_args()
 
@@ -498,12 +520,13 @@ def main() -> int:
     import tilelang
 
     tilelang.disable_cache()
+    policies = tuple(name for name in args.policies.split(",") if name)
     if args.stage in ("device", "all"):
-        result = device(args.case, args.capacity, torch)
+        result = device(args.case, args.capacity, torch, policies)
         print(json.dumps(result, indent=1))
         (args.out / f"device_{args.case}.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
     if args.stage in ("bench", "all"):
-        result = bench(args.case, args.capacity, args.rounds, torch, torch_npu)
+        result = bench(args.case, args.capacity, args.rounds, torch, torch_npu, policies)
         print(json.dumps({k: v for k, v in result.items() if k != "variants"}, indent=1))
         for variant, stats in result["variants"].items():
             print(variant, {k: v for k, v in stats.items() if k != "samples_ms"})
