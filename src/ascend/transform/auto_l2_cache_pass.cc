@@ -24,7 +24,6 @@
 #include <tvm/tirx/transform.h>
 
 #include "ascend/op/builtin.h"
-#include "ascend/op/copy.h"
 #include "ascend/transform/l2_cache_access_analysis.h"
 #include "ascend/transform/l2_cache_policy.h"
 #include "ascend/transform/l2_cache_reuse_analysis.h"

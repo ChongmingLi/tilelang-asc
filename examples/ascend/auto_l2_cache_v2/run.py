@@ -33,7 +33,6 @@ import cases  # noqa: E402
 
 ARCH = cases.ARCH
 ENABLE = "tl.enable_auto_l2_cache"
-VERBOSE = "tl.auto_l2_cache_verbose"
 CAPACITY = "tl.l2_cache_size_bytes"
 USER_KEY = "l2_cache_ctrl"
 PASS_NAME = "tl.AutoL2Cache"

@@ -8,9 +8,9 @@
  * l2_cache_access_analysis.h and l2_cache_reuse_analysis.h.
  *
  * Version one optimizes GM loads only, and only with two hardware modes:
- * NORMAL_LAST_VICTIM (1) for a proven reuse under cache pressure, and
- * NOTALLOC_KEEP (4) for a proven one-pass stream. Every other verdict keeps
- * the path default.
+ * NORMAL_LAST_VICTIM (1) for a proven reuse whose retention interval reaches
+ * the L2 capacity, and NOTALLOC_KEEP (4) for a proven one-pass stream. Every
+ * other verdict keeps the path default.
  */
 
 #ifndef TVM_TL_ASCEND_TRANSFORM_L2_CACHE_POLICY_H_

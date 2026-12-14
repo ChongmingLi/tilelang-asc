@@ -92,10 +92,9 @@ class PassConfigKey(str, Enum):
 
     A GM load whose reuse is proven is lowered with NORMAL_LAST_VICTIM once the
     bytes competing between its two reads reach the L2 capacity, and a GM load
-    proven to read each byte once is lowered with NOTALLOC_KEEP once one
-    block's cache pressure reaches the L2 capacity. Every other copy keeps its
-    path default, and an explicit ``T.copy(..., l2_cache_ctrl=...)`` always
-    wins.
+    proven to read each byte once is lowered with NOTALLOC_KEEP whatever its
+    size or the cache pressure. Every other copy keeps its path default, and
+    an explicit ``T.copy(..., l2_cache_ctrl=...)`` always wins.
     """
 
     TL_AUTO_L2_CACHE_VERBOSE = "tl.auto_l2_cache_verbose"
@@ -103,8 +102,8 @@ class PassConfigKey(str, Enum):
     with ``l2_cache_policy_reason``. Default: False."""
 
     TL_L2_CACHE_SIZE_BYTES = "tl.l2_cache_size_bytes"
-    """L2 capacity in bytes used by AutoL2Cache; it is also the threshold both
-    automatic modes require. Default: the dav-3510 profile (128 MiB)."""
+    """L2 capacity in bytes used by AutoL2Cache; it is the threshold the retained
+    mode requires. Default: the dav-3510 profile (128 MiB)."""
 
     TL_ENABLE_AUTO_WARP_SPECIALIZATION = "tl.enable_auto_warp_specialization"
     """Name of the automatic warp-specialization scheduler to run (e.g.

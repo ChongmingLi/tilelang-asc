@@ -340,10 +340,10 @@ def AutoL2Cache(arch: str):
     collected and normalized, its reuse is proven or refuted, and a copy that
     carries no ``l2_cache_ctrl`` receives the policy verdict in that
     annotation, which copy lowering already reads. A proven one-pass GM load
-    is lowered with ``NOTALLOC_KEEP`` once one block's cache pressure reaches
-    the L2 capacity, and a load with a proven reuse under interval pressure is
-    lowered with ``NORMAL_LAST_VICTIM``; every other verdict keeps the path
-    default.
+    is lowered with ``NOTALLOC_KEEP`` whatever its size or the cache pressure,
+    and a load with a proven reuse whose retention interval reaches the L2
+    capacity is lowered with ``NORMAL_LAST_VICTIM``; every other verdict keeps
+    the path default.
 
     The pass itself always runs. The pipeline inserts it only when
     ``PassConfigKey.TL_ENABLE_AUTO_L2_CACHE`` is set, and an arch without a
