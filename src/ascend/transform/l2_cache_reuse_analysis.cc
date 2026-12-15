@@ -935,10 +935,12 @@ ReuseAnalysis ReuseAnalysis::Analyze(const AccessCollection &collection) {
     }
   }
 
-  ComputeRetentionIntervals(collection, read_pairs, &analysis);
+  // The verdict comes first: the same-site retention interval reads the reuse
+  // result, and computing it before the verdict left that branch dead.
   for (SiteReuse &reuse : analysis.sites) {
     DeriveVerdict(&reuse);
   }
+  ComputeRetentionIntervals(collection, read_pairs, &analysis);
   analysis.proof_queries = budget.queries;
   analysis.proof_budget_exhausted = budget.exhausted;
   return analysis;
