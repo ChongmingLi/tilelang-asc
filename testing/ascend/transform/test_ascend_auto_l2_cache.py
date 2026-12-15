@@ -18,7 +18,7 @@ import pytest
 from tilelang import tvm, transform as tl_transform
 from tilelang.ascend import transform
 from tvm import tirx
-from testing.ascend._ir import calls, copy, kernel
+from testing.ascend._ir import calls, copy, kernel, seq
 
 ARCH = "dav-3510"
 USER_KEY = "l2_cache_ctrl"
@@ -364,10 +364,13 @@ def test_policy_keeps_likely_reuse_at_the_default():
     assert decision["reason"] == "insufficient_evidence"
 
 
-def test_policy_keeps_likely_streaming_at_the_default():
-    decision = _decide(reuse=REUSE["unknown"], evidence=EVIDENCE["likely"])
-    assert decision["mode"] is None
-    assert decision["reason"] == "likely_streaming"
+def test_policy_reports_one_reason_for_an_unknown_verdict():
+    # The analysis never produces structural streaming evidence, so an unknown
+    # verdict has one reason whatever the evidence says.
+    for evidence in ("likely", "unknown"):
+        decision = _decide(reuse=REUSE["unknown"], evidence=EVIDENCE[evidence])
+        assert decision["mode"] is None
+        assert decision["reason"] == "unknown_reuse"
 
 
 def test_policy_keeps_unknown_reuse_at_the_default():
@@ -552,3 +555,86 @@ def test_report_counts_an_unresolved_site_as_analyzed_but_not_classified():
     assert report["analyzed_access_sites"] == 1
     assert report["classified_access_sites"] == 0
     assert report["auto_hinted_access_sites"] == 0
+
+
+# ---- branch state ------------------------------------------------------------
+
+
+def test_branch_writes_merge_into_a_select_not_a_constant():
+    # s = 0; if flag > 0 { s = 1 } else { nothing }; A[s * 64] and A[0].
+    # The else path leaves s at 0, so the second copy's data is read again and
+    # must not be proven one-pass.
+    a = _gm("A", 256)
+    ub1, ub2 = _ub("ub1", 64), _ub("ub2", 64)
+    cell = tirx.decl_buffer((1,), "int32", name="m", scope="local.var")
+    flag = tirx.Var("flag", "int32")
+    body = seq(
+        tirx.BufferStore(cell, 0, [0]),
+        tirx.IfThenElse(flag > 0, tirx.BufferStore(cell, 1, [0]), tirx.Evaluate(tirx.const(0, "int32"))),
+        copy(a, ub1, src_indices=[cell[0] * 64], src_shape=[64]),
+        copy(a, ub2, src_indices=[0], src_shape=[64]),
+    )
+    body, _ = _in_blocks(body, 1)
+    sites = _sites(kernel(body, buffers=[ub1, ub2, cell], params=[a, flag]))
+    assert sites[1]["reuse"] == "unknown"
+    assert sites[1]["decision"]["mode"] is None
+
+
+def test_else_branch_resolves_indices_with_the_entry_state():
+    # The copy inside the else branch reads the state on entry, not the value
+    # the then branch wrote.
+    a = _gm("A", 256)
+    ub0, ub1 = _ub("ub0", 64), _ub("ub1", 64)
+    cell = tirx.decl_buffer((1,), "int32", name="m", scope="local.var")
+    flag = tirx.Var("flag", "int32")
+    body = seq(
+        tirx.BufferStore(cell, 0, [0]),
+        copy(a, ub0, src_indices=[0], src_shape=[64]),
+        tirx.IfThenElse(
+            flag > 0,
+            tirx.BufferStore(cell, 1, [0]),
+            copy(a, ub1, src_indices=[cell[0] * 64], src_shape=[64]),
+        ),
+    )
+    body, _ = _in_blocks(body, 1)
+    sites = _sites(kernel(body, buffers=[ub0, ub1, cell], params=[a, flag]))
+    assert _conclusion(sites[1], "across_site", other_site=0)["relation"] != "disjoint"
+    assert sites[1]["reuse"] == "unknown"
+
+
+def test_atomic_armed_on_one_branch_keeps_a_later_store_atomic():
+    a = _gm("A", 64)
+    ub = _ub("ub", 64)
+    flag = tirx.Var("flag", "int32")
+    arm = tirx.Evaluate(
+        tirx.call_intrin("void", tvm.ir.Op.get("tl.ascend_set_atomic"), tirx.StringImm("add"), tirx.const(0, "float32"))
+    )
+    disarm = tirx.Evaluate(tirx.call_intrin("void", tvm.ir.Op.get("tl.ascend_set_atomic_none")))
+    body = seq(tirx.IfThenElse(flag > 0, arm, disarm), copy(ub, a, dst_indices=[0], dst_shape=[64]))
+    body, _ = _in_blocks(body, 1)
+    site = _sites(kernel(body, buffers=[ub], params=[a, flag]))[0]
+    assert site["operation"] == "atomic"
+
+
+# ---- retention interval ------------------------------------------------------
+
+
+def test_retention_interval_counts_one_iteration_of_a_middle_load():
+    # Every iteration reads A[0:64], B[0:64] and A[0:64] again. The load between
+    # the two A reads competes once per iteration, not once per block.
+    a, b = _gm("A", 64), _gm("B", 64)
+    ub1, ub2, ub3 = _ub("ub1", 64), _ub("ub2", 64), _ub("ub3", 64)
+    step = tirx.Var("step", "int32")
+    body = seq(
+        copy(a, ub1, src_indices=[0], src_shape=[64]),
+        copy(b, ub2, src_indices=[0], src_shape=[64]),
+        copy(a, ub3, src_indices=[0], src_shape=[64]),
+    )
+    body = tirx.For(step, 0, 64, tirx.ForKind.SERIAL, body)
+    body, _ = _in_blocks(body, 1)
+    mod = kernel(body, buffers=[ub1, ub2, ub3], params=[a, b])
+    sites = _sites(mod, capacity=4096)
+    # 256 B of reused data, plus the 256 B the two other loads move per
+    # iteration; the whole block would be 256 + 64 * 256 B.
+    assert sites[0]["retention_interval_bytes"] == 768
+    assert _modes(_run(mod, **{"tl.l2_cache_size_bytes": 4096})) == [None, None, None]

@@ -5,6 +5,8 @@
 
 #include "ascend/transform/l2_cache_policy.h"
 
+#include "ascend/op/copy.h"
+
 #include <algorithm>
 #include <cstdint>
 
@@ -27,9 +29,10 @@ namespace {
 // a number that is legal on one is not automatically legal on the other.
 //
 // The capacity is the upper end of the range measured on Ascend 950 DP (64 to
-// 128 MiB). Using the upper bound is conservative: a small stream whose
-// warm-input behaviour is unknown is not bypassed merely because it exceeds a
-// fraction of the smaller possible capacity.
+// 128 MiB). A proven one-pass load is bypassed without reading it, so the
+// value only gates the retained mode: on a 64 MiB part an interval in
+// [64, 128) MiB loses a retention it could have kept. Set
+// tl.l2_cache_size_bytes to the real capacity to recover it.
 L2HwProfile MakeDav3510Profile() {
   L2HwProfile profile;
   profile.arch = "dav-3510";
@@ -48,12 +51,11 @@ std::string DescribeBytes(int64_t bytes) {
   return bytes < 0 ? "unknown" : std::to_string(bytes);
 }
 
-/*! \brief Whether \p path is a GM load route this version may optimize. */
+} // namespace
+
 bool IsOptimizableLoadPath(AccessPath path) {
   return path == AccessPath::kGMToUB || path == AccessPath::kGMToL1;
 }
-
-} // namespace
 
 const L2HwProfile *L2HwProfile::Get(const std::string &arch) {
   if (arch == kDav3510.arch) {
@@ -80,16 +82,17 @@ const std::vector<int> &L2HwProfile::LegalModes(AccessPath path) const {
 }
 
 std::optional<int> L2HwProfile::PathDefault(AccessPath path) const {
-  // Mirrors AscendCopyNode::Lower: loads and the fixpipe store default to
-  // NORMAL_FIRST_VICTIM. UB->GM defaults to asc_store_l2_cache_mode's
-  // NOTALLOC_CLEAN(4); the equal numeric value on a load is NOTALLOC_KEEP.
+  // The defaults lowering applies, shared with AscendCopyNode::Lower: loads
+  // and the fixpipe store default to NORMAL_FIRST_VICTIM, UB->GM to
+  // asc_store_l2_cache_mode's NOTALLOC_CLEAN(4), whose numeric value on a
+  // load means NOTALLOC_KEEP.
   switch (path) {
   case AccessPath::kGMToUB:
   case AccessPath::kGMToL1:
   case AccessPath::kL0CToGM:
-    return 0;
+    return kDefaultL2CacheCtrl;
   case AccessPath::kUBToGM:
-    return 4;
+    return kDefaultStoreL2CacheCtrl;
   case AccessPath::kUnknown:
     return std::nullopt;
   }
@@ -116,8 +119,7 @@ const char *DecisionReasonName(DecisionReason reason) {
     return "reuse_detected";
   case DecisionReason::kProvenStreaming:
     return "proven_streaming";
-  case DecisionReason::kLikelyStreaming:
-    return "likely_streaming";
+
   case DecisionReason::kUnknownAccess:
     return "unknown_access";
   case DecisionReason::kUnknownReuse:
@@ -209,13 +211,8 @@ PolicyDecision DecideL2CachePolicy(const PolicyInput &input,
     decision.reason = DecisionReason::kProvenStreaming;
     decision.detail = "proven one-pass load bypasses L2";
   } else {
-    decision.reason = input.evidence == EvidenceLevel::kLikely
-                          ? DecisionReason::kLikelyStreaming
-                          : DecisionReason::kUnknownReuse;
-    decision.detail =
-        input.evidence == EvidenceLevel::kLikely
-            ? "structural streaming evidence without a proof"
-            : "reuse could be neither proven nor refuted";
+    decision.reason = DecisionReason::kUnknownReuse;
+    decision.detail = "reuse could be neither proven nor refuted";
     return decision;
   }
 

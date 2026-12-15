@@ -21,6 +21,7 @@
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ir/cast.h>
+#include <tvm/runtime/logging.h>
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
@@ -59,6 +60,11 @@ struct ProofBudget {
 struct ProofQuery {
   explicit ProofQuery(ProofBudget *budget) : budget(budget) {
     if (budget->queries >= kMaxProofQueries) {
+      if (!budget->exhausted) {
+        LOG(DEBUG) << "[AutoL2Cache] disjointness proof budget exhausted after "
+                   << budget->queries
+                   << " queries; the remaining pairs stay undecided";
+      }
       budget->exhausted = true;
       return;
     }
@@ -128,17 +134,15 @@ bool ProveRegionsDisjoint(const Array<Range> &a, const ConstrSet &a_ctx,
                        (b_min + b_extent <= a_min);
   }
   any_dim_disjoint = ana.Simplify(any_dim_disjoint);
-  if (ana.CanProve(any_dim_disjoint)) {
-    return true;
-  }
   if (HasFloatNode(any_dim_disjoint) || HasFloatNode(a_local) ||
       HasFloatNode(b_local) || HasFloatNode(instance_ctx)) {
-    // Z3 creates integer atoms for opaque expressions. Asking it to bound a
-    // floating-point atom is fatal, so an arithmetic non-proof is the final
-    // verdict for these contexts.
+    // Z3 creates integer atoms for opaque expressions, and asking it to bound
+    // a floating-point atom is fatal. Analyzer::CanProve falls back to Z3 on
+    // its own, so a float anywhere means no proof attempt at all.
     return false;
   }
-  return ana.z3_prover.CanProve(any_dim_disjoint);
+  // One query: CanProve already ends in z3_prover.CanProve.
+  return ana.CanProve(any_dim_disjoint);
 }
 
 /*! \brief Rename every variable of \p vars on both sides of a proof. */
@@ -366,6 +370,8 @@ PairRelation ClassifyCorrespondingRegions(const AccessSite &a,
   return result;
 }
 
+bool IsPositive(RegionRelation relation);
+
 /*! \brief The relation of two sites of one storage. */
 PairRelation CompareSites(const AccessSite &a, const AccessSite &b,
                           ProofBudget *budget) {
@@ -387,6 +393,21 @@ PairRelation CompareSites(const AccessSite &a, const AccessSite &b,
     result.detail = "sub-byte elements may share a physical byte";
     return result;
   }
+  // The lockstep classification needs no Z3 query, and a proven positive
+  // relation already rules out disjointness, so it runs first.
+  PairRelation lockstep;
+  bool have_lockstep = false;
+  if (a.operation == AccessOperation::kLoad &&
+      b.operation == AccessOperation::kLoad) {
+    Map<Var, PrimExpr> a_sub, b_sub;
+    if (CorrespondingIterations(a, b, &a_sub, &b_sub)) {
+      lockstep = ClassifyCorrespondingRegions(a, b, a_sub, b_sub);
+      have_lockstep = true;
+      if (IsPositive(lockstep.relation)) {
+        return lockstep;
+      }
+    }
+  }
   if (ProveSitesDisjoint(a, b, budget)) {
     result.relation = RegionRelation::kDisjoint;
     result.level = EvidenceLevel::kProven;
@@ -405,12 +426,11 @@ PairRelation CompareSites(const AccessSite &a, const AccessSite &b,
     result.detail = "a non-load site cannot prove read reuse";
     return result;
   }
-  Map<Var, PrimExpr> a_sub, b_sub;
-  if (!CorrespondingIterations(a, b, &a_sub, &b_sub)) {
+  if (!have_lockstep) {
     result.detail = "the two sites do not iterate in lockstep";
     return result;
   }
-  return ClassifyCorrespondingRegions(a, b, a_sub, b_sub);
+  return lockstep;
 }
 
 // ============================================================================
@@ -641,7 +661,6 @@ void DeriveVerdict(SiteReuse *reuse) {
   bool same_site_disjoint = false;
   bool block_disjoint = false;
   bool pairs_disjoint = true;
-  bool likely_disjoint = false;
   for (const Conclusion &conclusion : reuse->conclusions) {
     switch (conclusion.kind) {
     case ConclusionKind::kRegionKnown:
@@ -662,13 +681,6 @@ void DeriveVerdict(SiteReuse *reuse) {
         } else if (conclusion.level == EvidenceLevel::kLikely) {
           positive_likely = true;
           likely_scope |= ScopeOf(conclusion.kind);
-        }
-      } else if (conclusion.relation == RegionRelation::kDisjoint &&
-                 conclusion.level == EvidenceLevel::kLikely) {
-        // Structural evidence only: it never completes a no-reuse proof.
-        likely_disjoint = true;
-        if (conclusion.kind == ConclusionKind::kAcrossSite) {
-          pairs_disjoint = false;
         }
       } else if (conclusion.relation == RegionRelation::kDisjoint &&
                  conclusion.level == EvidenceLevel::kProven) {
@@ -703,10 +715,7 @@ void DeriveVerdict(SiteReuse *reuse) {
     return;
   }
   reuse->result = ReuseResult::kUnknown;
-  // Structural evidence that no scope reuses the data, without a proof in
-  // every scope, is reported as likely streaming rather than as unknown.
-  reuse->evidence = likely_disjoint ? EvidenceLevel::kLikely
-                                    : EvidenceLevel::kUnknown;
+  reuse->evidence = EvidenceLevel::kUnknown;
   reuse->scope = kNoScope;
 }
 
@@ -734,10 +743,19 @@ void ComputeRetentionIntervals(
     const size_t hi = std::max(a.order, b.order);
     int64_t competing = 0;
     for (const AccessSite &middle : sites) {
-      if (middle.order > lo && middle.order < hi &&
-          middle.operation == AccessOperation::kLoad &&
-          middle.bytes_per_block > 0) {
-        competing = SaturatingAdd(competing, middle.bytes_per_block);
+      if (middle.order <= lo || middle.order >= hi ||
+          middle.operation != AccessOperation::kLoad) {
+        continue;
+      }
+      // A load in the same loop body competes once per iteration; only a load
+      // outside that body puts its whole block traffic between the two reads.
+      const bool same_loop =
+          middle.innermost_loop.defined() && a.innermost_loop.defined() &&
+          middle.innermost_loop.same_as(a.innermost_loop);
+      const int64_t bytes =
+          same_loop ? middle.bytes_per_exec : middle.bytes_per_block;
+      if (bytes > 0) {
+        competing = SaturatingAdd(competing, bytes);
       }
     }
     const int64_t interval = SaturatingAdd(working_set, competing);

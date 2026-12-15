@@ -176,6 +176,10 @@ public:
 
   ScalarMap Save() const { return values_; }
 
+  /*! \brief Reset the tracked values to a saved state. The loop stack is
+   *         unchanged: only the values a branch wrote are rolled back. */
+  void Restore(const ScalarMap &state) { values_ = state; }
+
   /*! \brief The tracked state of \p cell, or unset when it is untracked. */
   std::optional<ScalarValue> Find(const Var &cell) const {
     auto it = values_.find(cell);
@@ -210,16 +214,26 @@ public:
    */
   void MergeBranches(const ScalarMap &before, const ScalarMap &then_state,
                      const ScalarMap &else_state, const PrimExpr &cond) {
-    for (const auto &[cell, then_entry] : then_state) {
-      const std::optional<ScalarValue> before_entry = FindIn(before, cell);
+    // A cell only the else branch wrote is absent from then_state, so the
+    // merge walks the union of both branch states.
+    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> cells;
+    for (const auto &entry : then_state) {
+      cells.insert(entry.first);
+    }
+    for (const auto &entry : else_state) {
+      cells.insert(entry.first);
+    }
+    for (const Var &cell : cells) {
+      const std::optional<ScalarValue> then_entry = FindIn(then_state, cell);
       const std::optional<ScalarValue> else_entry = FindIn(else_state, cell);
+      const std::optional<ScalarValue> before_entry = FindIn(before, cell);
       const bool then_changed = Changed(then_entry, before_entry);
       const bool else_changed = Changed(else_entry, before_entry);
       if (!then_changed && !else_changed) {
         continue;
       }
       if (then_changed && else_changed) {
-        Store(cell, MergeValues(cond, then_entry.value, else_entry->value));
+        Store(cell, MergeValues(cond, ValueOf(then_entry), ValueOf(else_entry)));
         continue;
       }
       if (!before_entry.has_value() ||
@@ -228,10 +242,10 @@ public:
         continue;
       }
       Store(cell, then_changed
-                      ? MergeValues(cond, then_entry.value,
+                      ? MergeValues(cond, ValueOf(then_entry),
                                     before_entry->value)
                       : MergeValues(cond, before_entry->value,
-                                    else_entry->value));
+                                    ValueOf(else_entry)));
     }
   }
 
@@ -243,6 +257,11 @@ private:
       return std::nullopt;
     }
     return it->second;
+  }
+
+  /*! \brief The value of an entry, or unset when the cell is untracked. */
+  static std::optional<PrimExpr> ValueOf(const std::optional<ScalarValue> &entry) {
+    return entry.has_value() ? entry->value : std::nullopt;
   }
 
   /*! \brief Whether \p entry differs from \p before. Both describe the same
@@ -585,8 +604,10 @@ private:
 
   void VisitStmt_(const IfThenElseNode *op) final {
     const ScalarMap before = state_.Save();
+    const bool atomic_before = atomic_armed_;
     ConstrVisitor::VisitExpr(op->condition);
     ScalarMap then_state;
+    bool atomic_then = atomic_before;
     {
       auto guard = MakeGuard(op->condition);
       conditions_.push_back(op->condition);
@@ -595,8 +616,15 @@ private:
       --conditional_depth_;
       conditions_.pop_back();
       then_state = state_.Save();
+      atomic_then = atomic_armed_;
     }
+    // The else branch runs with the state on entry. Leaving the then branch's
+    // writes in place would resolve its indices with them and would make the
+    // merge see both branches as having written the same value.
+    state_.Restore(before);
+    atomic_armed_ = atomic_before;
     ScalarMap else_state = before;
+    bool atomic_else = atomic_before;
     if (op->else_case) {
       auto guard = MakeGuard(Not(op->condition));
       conditions_.push_back(Not(op->condition));
@@ -605,8 +633,12 @@ private:
       --conditional_depth_;
       conditions_.pop_back();
       else_state = state_.Save();
+      atomic_else = atomic_armed_;
     }
     state_.MergeBranches(before, then_state, else_state, op->condition);
+    // An atomic mode armed on either path stays armed: the merged state must
+    // never classify a later store as a plain store.
+    atomic_armed_ = atomic_then || atomic_else;
   }
 
   void VisitStmt_(const BufferStoreNode *op) final {

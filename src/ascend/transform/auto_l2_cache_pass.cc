@@ -167,7 +167,7 @@ FunctionReport AnalyzeFunction(const PrimFunc &func, const L2HwProfile &profile,
 bool IsEligible(const AccessSite &site) {
   return site.call.defined() && !site.has_explicit_hint &&
          site.operation == AccessOperation::kLoad &&
-         (site.path == AccessPath::kGMToUB || site.path == AccessPath::kGMToL1);
+         IsOptimizableLoadPath(site.path);
 }
 
 /*! \brief Escape a string for a JSON document. */

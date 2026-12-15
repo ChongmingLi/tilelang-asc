@@ -46,7 +46,6 @@ enum class DecisionReason {
   kExplicitHintPreserved,
   kReuseDetected,
   kProvenStreaming,
-  kLikelyStreaming,
   kUnknownAccess,
   kUnknownReuse,
   kInsufficientEvidence,
@@ -122,6 +121,9 @@ struct PolicyDecision {
  * \param profile Hardware profile of the target.
  * \return The mode to record, with the source and reason for the verdict.
  */
+/*! \brief Whether \p path is a GM load route this version may optimize. */
+bool IsOptimizableLoadPath(AccessPath path);
+
 PolicyDecision DecideL2CachePolicy(const PolicyInput &input,
                                    const L2HwProfile &profile);
 
