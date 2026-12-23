@@ -57,7 +57,7 @@ from .kernel import (  # noqa: F401
     get_thread_extent,
     get_thread_extents,
 )
-from .schedule_hint import PerCoreTask, Stage, Task, assume_conflict, assume_no_conflict  # noqa: F401
+from .schedule_hint import PerCoreTask, Stage, Task, assume_conflict, assume_no_conflict, sync_scope  # noqa: F401
 from .tile_schedule import (  # noqa: F401
     AscendBaseTileScheduler,
     AscendBatchedTileScheduler,
@@ -65,6 +65,7 @@ from .tile_schedule import (  # noqa: F401
     AscendMGroupedTileScheduler,
     AscendTileScheduler,
 )
+from .cross_core_ring import CrossCoreRing  # noqa: F401
 from .frame import Cube, CubeFrame, SimdVF, SimdVFFrame, SimtVF, SimtVFFrame, Vector, VectorFrame  # noqa: F401
 
 from .communication import *  # noqa: F401,F403
@@ -98,11 +99,13 @@ _ASCEND_API_ALL = (
     "AscendKGroupedTileScheduler",
     "AscendMGroupedTileScheduler",
     "AscendTileScheduler",
+    "CrossCoreRing",
     "Cube",
     "CubeFrame",
     "MixedKernel",
     "PerCoreTask",
     "Stage",
+    "sync_scope",
     "Task",
     "SimdVF",
     "SimdVFFrame",

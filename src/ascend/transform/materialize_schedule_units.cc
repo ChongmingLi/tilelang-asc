@@ -83,6 +83,24 @@ public:
 private:
   Stmt VisitStmt(const Stmt &stmt) final {
     if (const auto *attribute = stmt.as<AttrStmtNode>()) {
+      if (attribute->attr_key == tl::attr::kAscendSyncScope) {
+        ICHECK_EQ(task_marker_depth_, 0)
+            << "T.sync_scope must wrap complete scheduler tasks; it cannot "
+               "appear inside T.Task";
+        ICHECK_EQ(per_core_task_depth_, 0)
+            << "T.sync_scope must wrap complete scheduler tasks; it cannot "
+               "appear inside T.PerCoreTask";
+        PrimExpr mode_expr = attribute->node.cast<PrimExpr>();
+        const auto *mode = mode_expr.as<IntImmNode>();
+        ICHECK(mode != nullptr && (mode->value == 0 || mode->value == 1))
+            << "T.sync_scope expects mode 0 (auto) or 1 (manual), got "
+            << mode_expr;
+        int64_t scope_id = mode->value == 1 ? ++next_manual_sync_scope_id_ : 0;
+        manual_sync_scope_stack_.push_back(scope_id);
+        Stmt body = VisitStmt(attribute->body);
+        manual_sync_scope_stack_.pop_back();
+        return body;
+      }
       if (attribute->attr_key == tl::attr::kAscendStage) {
         ICHECK_EQ(task_marker_depth_, 0)
             << "T.Stage must wrap a complete scheduler task; it cannot appear "
@@ -98,6 +116,10 @@ private:
         const auto *normalized = result.as<AttrStmtNode>();
         ICHECK(normalized && normalized->attr_key == tl::attr::kAscendTask);
         TaskMetadata metadata;
+        if (!manual_sync_scope_stack_.empty() &&
+            manual_sync_scope_stack_.back() > 0) {
+          metadata.manual_sync_scope = manual_sync_scope_stack_.back();
+        }
         return AttrStmt(MergeTaskMetadata(metadata, normalized->node),
                         normalized->attr_key, normalized->value,
                         normalized->body, normalized->span);
@@ -110,6 +132,10 @@ private:
         Stmt body = VisitStmt(attribute->body);
         --per_core_task_depth_;
         TaskMetadata metadata;
+        if (!manual_sync_scope_stack_.empty() &&
+            manual_sync_scope_stack_.back() > 0) {
+          metadata.manual_sync_scope = manual_sync_scope_stack_.back();
+        }
         return AttrStmt(MergeTaskMetadata(metadata, attribute->node),
                         attribute->attr_key, attribute->value, std::move(body),
                         attribute->span);
@@ -134,6 +160,10 @@ private:
     }
 
     TaskMetadata metadata;
+    if (!manual_sync_scope_stack_.empty() &&
+        manual_sync_scope_stack_.back() > 0) {
+      metadata.manual_sync_scope = manual_sync_scope_stack_.back();
+    }
     return AttrStmt(MergeTaskMetadata(metadata, IntImm(DataType::Int(32), 0)),
                     tl::attr::kAscendTask, IntImm(DataType::Int(32), 1), stmt,
                     stmt->span);
@@ -141,6 +171,8 @@ private:
 
   int task_marker_depth_{0};
   int per_core_task_depth_{0};
+  int64_t next_manual_sync_scope_id_{0};
+  std::vector<int64_t> manual_sync_scope_stack_;
 };
 
 ScheduleUnitMetadata MakeInitialScheduleMetadata() {
@@ -282,7 +314,8 @@ ValidatedTask ValidateTask(const AttrStmt &task) {
   uint16_t issue_pipe_mask = resource_usage.pipe_mask;
   if (AnalyzeSpecialRegisterWrites(task) != 0)
     issue_pipe_mask |= static_cast<uint16_t>(ResourcePipe::kScalar);
-  ICHECK((issue_pipe_mask & (issue_pipe_mask - 1)) == 0)
+  ICHECK(issue_pipe_mask == kAllResourcePipes ||
+         (issue_pipe_mask & (issue_pipe_mask - 1)) == 0)
       << "T.Task supports exactly one Ascend hardware pipe, but its body uses "
          "multiple pipes (mask="
       << issue_pipe_mask

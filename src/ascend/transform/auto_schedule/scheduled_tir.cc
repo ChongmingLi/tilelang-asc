@@ -407,10 +407,12 @@ SBlock EncodeScheduledTIR(ScheduledTIR scheduled_tir) {
   Map<String, Any> annotations = node->annotations;
   annotations.erase(kBufferVersionsMap);
   annotations.erase(kManualMultiBuffer);
+  annotations.erase(kManualMultiBufferViews);
   annotations.erase(kBufferVersionMode);
   annotations.erase(kUnlimitMemoryScopes);
   annotations.erase(kBufferAliasMap);
   annotations.erase(kVectorCount);
+  annotations.erase(kExplicitCoreMask);
   annotations.erase(kRootConflictHints);
   if (!scheduled_tir.metadata.buffer_versions.empty()) {
     annotations.Set(kBufferVersionsMap,
@@ -419,6 +421,11 @@ SBlock EncodeScheduledTIR(ScheduledTIR scheduled_tir) {
   if (!scheduled_tir.metadata.manual_buffer_versions.empty()) {
     annotations.Set(kManualMultiBuffer,
                     std::move(scheduled_tir.metadata.manual_buffer_versions));
+  }
+  if (!scheduled_tir.metadata.manual_buffer_view_versions.empty()) {
+    annotations.Set(
+        kManualMultiBufferViews,
+        std::move(scheduled_tir.metadata.manual_buffer_view_versions));
   }
   if (!scheduled_tir.metadata.buffer_version_modes.empty()) {
     annotations.Set(kBufferVersionMode,
@@ -436,6 +443,11 @@ SBlock EncodeScheduledTIR(ScheduledTIR scheduled_tir) {
   if (scheduled_tir.metadata.num_aiv_subcores.has_value()) {
     annotations.Set(kVectorCount,
                     Integer(scheduled_tir.metadata.num_aiv_subcores.value()));
+  }
+  if (scheduled_tir.metadata.explicit_core_mask.has_value()) {
+    annotations.Set(kExplicitCoreMask,
+                    Integer(static_cast<int>(
+                        scheduled_tir.metadata.explicit_core_mask.value())));
   }
   if (!scheduled_tir.metadata.root_conflict_hints.empty()) {
     annotations.Set(kRootConflictHints,
@@ -467,6 +479,15 @@ ScheduledTIR DecodeScheduledTIR(const SBlock &root, const ConstrSet &outer_ctx,
     ValidateBufferVersions(scheduled_tir.metadata.manual_buffer_versions,
                            "Manual buffer");
   }
+  if (auto value = root->annotations.Get(kManualMultiBufferViews)) {
+    scheduled_tir.metadata.manual_buffer_view_versions =
+        value.value().cast<BufferViewVersionMap>();
+    for (const auto &[buf, num_versions] :
+         scheduled_tir.metadata.manual_buffer_view_versions) {
+      ICHECK_GT(num_versions, 0) << "Manual buffer view version count for "
+                                 << buf << " must be positive";
+    }
+  }
   if (auto value = root->annotations.Get(kBufferVersionMode)) {
     scheduled_tir.metadata.buffer_version_modes =
         value.value().cast<BufferVersionModeMap>();
@@ -488,6 +509,17 @@ ScheduledTIR DecodeScheduledTIR(const SBlock &root, const ConstrSet &outer_ctx,
         << "Mixed-kernel vector_count must be the constant integer 1 or 2, got "
         << value.value();
     scheduled_tir.metadata.num_aiv_subcores = static_cast<int>(count->value);
+  }
+  if (auto value = root->annotations.Get(kExplicitCoreMask)) {
+    const auto *mask_imm = value.value().as<IntImmNode>();
+    ICHECK(mask_imm != nullptr && mask_imm->value > 0 &&
+           mask_imm->value <= static_cast<int64_t>(kCoreAll))
+        << "tl.explicit_core_mask must be a valid non-empty CoreMask, got "
+        << value.value();
+    CoreMask mask = static_cast<CoreMask>(mask_imm->value);
+    ICHECK(IsValidCoreMask(mask))
+        << "tl.explicit_core_mask is not a valid CoreMask: " << mask_imm->value;
+    scheduled_tir.metadata.explicit_core_mask = mask;
   }
   if (auto value = root->annotations.Get(kRootConflictHints)) {
     scheduled_tir.metadata.root_conflict_hints =

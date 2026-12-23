@@ -1705,6 +1705,18 @@ static void ScheduleSingleKernel(const Stmt &kernel_body, Target target,
   metadata.unlimit_memory_scopes = {};
   metadata.buffer_versions = unit_builder.GetSelectedBufferVersions();
 }
+
+void FreezeNodeStages(const std::vector<std::shared_ptr<IRStructure>> &nodes) {
+  for (const auto &node : nodes) {
+    if (node->GetStage() == kUnscheduledStage) {
+      node->SetStage(0);
+    }
+    if (node->IsControl()) {
+      auto *control = static_cast<ControlNode *>(node.get());
+      FreezeNodeStages(control->children);
+    }
+  }
+}
 } // namespace
 
 // Build and schedule each kernel, serializing the tree into ordinary TIR
@@ -1760,9 +1772,32 @@ tvm::transform::Pass AutoSchedule() {
   return CreatePrimFuncPass(pass_func, 0, "tl.AutoSchedule", {});
 }
 
+// Preserve original statement order without invoking Z3 scheduling, normalizing
+// unscheduled units to stage 0 so downstream PrepareMultiBuffer, ResolveCore,
+// InsertSync, and LowerScheduledTIR can run unchanged in Sync-Only mode.
+tvm::transform::Pass FreezeScheduleOrder() {
+  using namespace tirx::transform;
+  auto pass_func = [](PrimFunc func, const IRModule &,
+                      const tvm::transform::PassContext &) -> PrimFunc {
+    return RewriteTilelangKernels(
+        std::move(func), "FreezeScheduleOrder",
+        [](const TilelangKernelContext &context) {
+          ScheduledTIR scheduled_tir =
+              DecodeScheduledTIR(context.root, context.outer_ctx);
+          FreezeNodeStages(scheduled_tir.tree);
+          scheduled_tir.metadata.buffer_versions = {};
+          scheduled_tir.metadata.unlimit_memory_scopes = {};
+          return EncodeScheduledTIR(std::move(scheduled_tir));
+        });
+  };
+  return CreatePrimFuncPass(pass_func, 0, "tl.FreezeScheduleOrder", {});
+}
+
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
   refl::GlobalDef().def("tl.transform.AutoSchedule", AutoSchedule);
+  refl::GlobalDef().def("tl.transform.FreezeScheduleOrder",
+                        FreezeScheduleOrder);
 }
 
 } // namespace tl

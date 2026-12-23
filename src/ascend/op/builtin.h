@@ -14,6 +14,7 @@ namespace tl {
 // Ascend-specific pass configuration keys. Their string values remain stable
 // because they are part of the Python PassContext interface.
 static constexpr const char *kEnableAutoSchedule = "tl.enable_auto_schedule";
+static constexpr const char *kAscendSyncMode = "tl.ascend_sync_mode";
 
 /*!
  * \brief Marker op for user-declared auto-schedule conflict facts.
@@ -466,6 +467,28 @@ TVM_DLL const Op &ascend_control_store();
 TVM_DLL const Op &ascend_checked_uint64();
 TVM_DLL const Op &ascend_wait_control();
 TVM_DLL const Op &ascend_data_barrier();
+
+/*!
+ * \brief Compile-time acquire token consumer for Ascend automatic sync.
+ *
+ * ascend_consume_token(token_id, tl.region(buf, write_mask, extents...))
+ *
+ * Binds a subsequent reader of `buf` to an earlier `wait_until` token via
+ * InsertSync dependency analysis, then lowers to a no-op before codegen.
+ */
+TVM_DLL const Op &ascend_consume_token();
+
+/*!
+ * \brief Declarative cross-core ring lifecycle marker op.
+ *
+ * ascend_cross_core_ring_op(ring_id_str, op_kind_str, slot_expr)
+ *   op_kind_str: "seed" | "drain" | "acquire_produce" | "release_produce" |
+ *                "acquire_consume" | "release_consume"
+ *
+ * Lowered by LowerCrossCoreRings into balanced Mode-4 cross-core flag calls
+ * before AutoSchedule / Sync-Only. Never reaches codegen.
+ */
+TVM_DLL const Op &ascend_cross_core_ring_op();
 
 /*!
  * \brief Ascend scalar GM write bypassing dcache.

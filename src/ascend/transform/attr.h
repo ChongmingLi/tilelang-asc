@@ -31,6 +31,11 @@ constexpr const char *kAscendTask = "tl.ascend_task";
 // MaterializeScheduleUnits before AutoSchedule.
 constexpr const char *kAscendStage = "tl.ascend_stage";
 
+// Block-level synchronization scope override ("auto"=0, "manual"=1). Tasks
+// sharing a positive manual sync scope ID are exempt from intra-scope
+// automatic sync insertion while still synchronizing across scope boundaries.
+constexpr const char *kAscendSyncScope = "tl.ascend_sync_scope";
+
 // Short-lived scheduled-TIR wrapper shared by AutoSchedule, AssignCore,
 // PrepareMultiBuffer, ResolveCore, InsertSync, MaterializeMultiBuffer, and
 // LowerScheduledTIR. It carries stage/guard metadata without introducing task

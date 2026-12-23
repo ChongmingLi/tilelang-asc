@@ -5,7 +5,7 @@ from tvm import tirx
 from tvm.tirx import Buffer, IntImm, StringImm, call_intrin, op
 from tvm.tirx.script.builder.ir import attr
 
-__all__ = ["assume_conflict", "assume_no_conflict", "PerCoreTask", "Stage", "Task"]
+__all__ = ["assume_conflict", "assume_no_conflict", "PerCoreTask", "Stage", "sync_scope", "Task"]
 
 _ALL_ENCLOSING_SCOPES = -2
 
@@ -169,6 +169,25 @@ def Stage(stage: int):
     if isinstance(stage, bool) or not isinstance(stage, int) or stage < 0:
         raise ValueError(f"Stage must be a non-negative integer, got {stage!r}")
     return attr(IntImm("int64", stage), "tl.ascend_stage", tirx.const(1, "int32"))
+
+
+def sync_scope(mode: str = "auto"):
+    """Control automatic synchronization for a lexical block without disabling it kernel-wide.
+
+    Inside ``with T.sync_scope("manual"):``, user-written pipeline flags are
+    preserved verbatim and ``InsertSync`` skips inserting redundant intra-scope
+    synchronization, while still automatically synchronizing dependencies that
+    cross into or out of the scope boundary.
+
+    Parameters
+    ----------
+    mode : {"auto", "manual"}
+        ``"manual"`` exempts the enclosed statements from intra-scope automatic
+        synchronization; ``"auto"`` restores automatic synchronization.
+    """
+    if mode not in ("auto", "manual"):
+        raise ValueError(f"T.sync_scope mode must be 'auto' or 'manual', got {mode!r}")
+    return attr(IntImm("int32", 1 if mode == "manual" else 0), "tl.ascend_sync_scope", tirx.const(1, "int32"))
 
 
 def _emit_conflict_hint(a, b, *, level, cross, group, is_conflict):

@@ -149,6 +149,7 @@ def ascend_copy_fp8_stripes(dst, src, *, stripe_bytes: int, src_pitch_bytes: int
     """
     from math import prod
     from tvm import arith
+    from tilelang.language.builtin import access_ptr
     from .annotations import _BUFFER_PLACEMENT_SCOPES
 
     ub, l1 = _packed_fp8_buffers(dst, src)
@@ -158,22 +159,24 @@ def ascend_copy_fp8_stripes(dst, src, *, stripe_bytes: int, src_pitch_bytes: int
     for buf, scope in ((ub, "shared.dyn"), (l1, "shared.l1")):
         if any(not isinstance(dim, tirx.IntImm) or int(dim) <= 0 for dim in buf.shape):
             raise ValueError("FP8 stripes require static positive buffer shapes")
-        if prod(map(int, buf.shape)) > _BUFFER_PLACEMENT_SCOPES[scope][1]:
-            raise ValueError(f"FP8 buffer exceeds {scope} capacity")
-        if not analyzer.can_prove(buf.elem_offset == 0) or any(
-            not analyzer.can_prove(st == prod(buf.shape[i + 1 :])) for i, st in enumerate(buf.strides)
-        ):
-            raise ValueError("FP8 stripes require contiguous buffers with zero base offset")
+        if any(not analyzer.can_prove(st == prod(buf.shape[i + 1 :])) for i, st in enumerate(buf.strides)):
+            raise ValueError("FP8 stripes require contiguous buffers")
+    if prod(map(int, l1.shape)) > _BUFFER_PLACEMENT_SCOPES["shared.l1"][1]:
+        raise ValueError("FP8 buffer exceeds shared.l1 capacity")
+    if not analyzer.can_prove(l1.elem_offset == 0):
+        raise ValueError("FP8 stripes require L1 buffer with zero base offset")
+    if not analyzer.can_prove(ub.elem_offset >= 0) or not analyzer.can_prove(
+        ub.elem_offset + ub.shape[0] <= _BUFFER_PLACEMENT_SCOPES["shared.dyn"][1]
+    ):
+        raise ValueError("FP8 buffer exceeds shared.dyn capacity")
     if any(str(i.dtype) not in ("int32", "int64", "uint32", "uint64") for i in (*src.indices, *dst.indices)):
         raise TypeError("FP8 stripe origins must use scalar 32-bit or 64-bit integer indices")
     rows, cols = map(int, l1.shape[-2:])
     if rows % 16 or cols % 32 or not all(analyzer.can_prove(i == 0) for i in dst.indices[-2:]):
         raise ValueError("Expected the origin of a complete 16x32-aligned L1 tile")
-    slot = 0
     for dim, index in zip(l1.shape[:-2], dst.indices[:-2]):
         if not analyzer.can_prove(index >= 0) or not analyzer.can_prove(index < dim):
             raise ValueError("Cannot prove FP8 slot is inside the L1 buffer")
-        slot = slot * int(dim) + index
 
     tile_bytes = rows * cols
     if any(isinstance(v, bool) or not isinstance(v, (int, tirx.IntImm)) for v in (stripe_bytes, src_pitch_bytes)):
@@ -188,7 +191,7 @@ def ascend_copy_fp8_stripes(dst, src, *, stripe_bytes: int, src_pitch_bytes: int
     # Cover all interleaved reads, including gaps but excluding trailing padding.
     span = (bursts - 1) * pitch + stripe
     offset = src.indices[0]
-    if not analyzer.can_prove(offset % 32 == 0):
+    if not analyzer.can_prove((ub.elem_offset + offset) % 32 == 0):
         raise ValueError("Expected a 32-byte aligned FP8 source")
     max_offset = int(ub.shape[0]) - span
     if max_offset < 0 or not analyzer.can_prove(offset >= 0) or not analyzer.can_prove(offset <= max_offset):
@@ -196,8 +199,8 @@ def ascend_copy_fp8_stripes(dst, src, *, stripe_bytes: int, src_pitch_bytes: int
     return tirx.call_intrin(
         "void",
         tirx.op.Op.get("tl.ascend_copy_ubuf_to_cbuf"),
-        l1.access_ptr("w", offset=slot * tile_bytes, extent=tile_bytes),
-        ub.access_ptr("r", offset=offset, extent=span),
+        access_ptr(dst, "w", extent=tile_bytes),
+        access_ptr(src, "r", extent=span),
         0,
         bursts,
         stripe // 32,

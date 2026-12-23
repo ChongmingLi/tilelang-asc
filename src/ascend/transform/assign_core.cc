@@ -229,12 +229,12 @@ static void AssignCrossCoreTasksInList(
   }
 }
 
-static void
-AssignCrossCoreTasks(const std::vector<std::shared_ptr<IRStructure>> &root,
-                     const std::vector<TaskNode *> &all_tasks,
-                     const CoreMaskAvailability &availability,
-                     CoreMask vector_mask) {
-  CoreMask kernel_core_mask = kCoreUnassigned;
+static void AssignCrossCoreTasks(
+    const std::vector<std::shared_ptr<IRStructure>> &root,
+    const std::vector<TaskNode *> &all_tasks,
+    const CoreMaskAvailability &availability, CoreMask vector_mask,
+    std::optional<CoreMask> explicit_core_mask = std::nullopt) {
+  CoreMask kernel_core_mask = explicit_core_mask.value_or(kCoreUnassigned);
   CrossCoreCallMap cross_core_calls;
   for (TaskNode *task : all_tasks) {
     CoreMask core_mask = task->GetCoreMask();
@@ -260,22 +260,32 @@ AssignCrossCoreTasks(const std::vector<std::shared_ptr<IRStructure>> &root,
 // PrepareMultiBuffer has made its guard/counter decisions.
 class CoreMaskAssigner {
 public:
-  static void Assign(const std::vector<std::shared_ptr<IRStructure>> &root,
-                     const std::vector<TaskNode *> &all_tasks,
-                     const ffi::Optional<Var> &outer_sid,
-                     int num_aiv_subcores) {
-    CoreMaskAssigner assigner(root, all_tasks, outer_sid, num_aiv_subcores);
+  static void
+  Assign(const std::vector<std::shared_ptr<IRStructure>> &root,
+         const std::vector<TaskNode *> &all_tasks,
+         const ffi::Optional<Var> &outer_sid, int num_aiv_subcores,
+         std::optional<CoreMask> explicit_core_mask = std::nullopt) {
+    CoreMaskAssigner assigner(root, all_tasks, outer_sid, num_aiv_subcores,
+                              explicit_core_mask);
     assigner.Run();
   }
 
 private:
   CoreMaskAssigner(const std::vector<std::shared_ptr<IRStructure>> &root,
                    const std::vector<TaskNode *> &all_tasks,
-                   const ffi::Optional<Var> &outer_sid, int num_aiv_subcores)
+                   const ffi::Optional<Var> &outer_sid, int num_aiv_subcores,
+                   std::optional<CoreMask> explicit_core_mask)
       : root_(root), all_tasks_(all_tasks), availability_(all_tasks),
-        vector_mask_(VectorCoreMask(num_aiv_subcores)) {
-    if (outer_sid.has_value())
-      availability_.SetExternalVarCoreMask(outer_sid.value(), kCoreVector);
+        vector_mask_(VectorCoreMask(num_aiv_subcores)),
+        explicit_core_mask_(explicit_core_mask),
+        active_core_mask_(
+            explicit_core_mask.value_or(kCoreCube | vector_mask_)) {
+    if (outer_sid.has_value() &&
+        (!explicit_core_mask_.has_value() ||
+         (*explicit_core_mask_ & kCoreVector) != kCoreUnassigned)) {
+      availability_.SetExternalVarCoreMask(outer_sid.value(),
+                                           active_core_mask_ & kCoreVector);
+    }
     for (TaskNode *task : all_tasks_) {
       ICHECK_EQ(task->GetCoreMask(), kCoreUnassigned)
           << "AssignCore expects unresolved scheduled TIR and must run once "
@@ -286,7 +296,8 @@ private:
   void Run() {
     AssignCandidateCoreMasks();
     PropagateCandidateCapabilities();
-    AssignCrossCoreTasks(root_, all_tasks_, availability_, vector_mask_);
+    AssignCrossCoreTasks(root_, all_tasks_, availability_, vector_mask_,
+                         explicit_core_mask_);
     PropagateCandidateCapabilities();
   }
 
@@ -329,9 +340,82 @@ private:
     return result == kCoreUnassigned ? kCoreVector : result;
   }
 
+  static CoreMask GetDistributedOrHintCoreMask(const TaskNode *task) {
+    class Collector : public StmtExprVisitor {
+    public:
+      CoreMask mask{kCoreUnassigned};
+
+    private:
+      void VisitExpr_(const CallNode *op) final {
+        if (const auto *op_node = op->op.as<OpNode>()) {
+          const std::string &name = op_node->name;
+          if (name.rfind("tl.distributed.", 0) == 0 &&
+              name != "tl.distributed.rank" &&
+              name != "tl.distributed.world_size" &&
+              name != "tl.distributed.remote" &&
+              name != "tl.distributed.region") {
+            mask |= kCoreVector;
+          }
+        }
+        if (auto hint = op->annotations.Get("tl.ascend.core_hint")) {
+          if (const auto *code = hint.value().as<IntImmNode>()) {
+            if (code->value == 1) {
+              mask |= kCoreVector;
+            } else if (code->value == 2) {
+              mask |= kCoreCube;
+            }
+          }
+        }
+        StmtExprVisitor::VisitExpr_(op);
+      }
+    } collector;
+    collector(task->stmt);
+    return collector.mask;
+  }
+
+  static CoreMask GetManualFlagCoreMask(const TaskNode *task) {
+    const auto *marker = task->stmt.as<AttrStmtNode>();
+    const auto *eval = marker ? marker->body.as<EvaluateNode>() : nullptr;
+    const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
+    if (!call)
+      return kCoreUnassigned;
+    if (call->op.same_as(tl::ascend_set_flag()) ||
+        call->op.same_as(tl::ascend_wait_flag())) {
+      if (!call->args.empty()) {
+        if (const auto *event = call->args[0].as<StringImmNode>()) {
+          ResourcePipe p0 =
+              GetFlagEndpointPipe(event->value, FlagEndpoint::kSet);
+          ResourcePipe p1 =
+              GetFlagEndpointPipe(event->value, FlagEndpoint::kWait);
+          CoreMask mask = kCoreUnassigned;
+          auto add_pipe = [&](ResourcePipe p) {
+            if (p == ResourcePipe::kCube || p == ResourcePipe::kMTE1 ||
+                p == ResourcePipe::kFixpipe)
+              mask |= kCoreCube;
+            else if (p == ResourcePipe::kVector || p == ResourcePipe::kMTE3)
+              mask |= kCoreVector;
+          };
+          add_pipe(p0);
+          add_pipe(p1);
+          return mask != kCoreUnassigned ? mask : kCoreAll;
+        }
+      }
+    }
+    return kCoreUnassigned;
+  }
+
   static CoreMask GetCandidateCoreMask(const TaskNode *task) {
     uint16_t pipe_mask = task->GetPipeMask();
-    CoreMask result = kCoreUnassigned;
+    if (pipe_mask == kAllResourcePipes) {
+      // Standalone PIPE_ALL barrier (e.g. inside T.sync_scope("manual")).
+      CoreMask hint = GetDistributedOrHintCoreMask(task);
+      return hint != kCoreUnassigned ? hint : GetScalarMemoryMask(task);
+    }
+    if (CoreMask flag_mask = GetManualFlagCoreMask(task);
+        flag_mask != kCoreUnassigned) {
+      return flag_mask;
+    }
+    CoreMask result = GetDistributedOrHintCoreMask(task);
     if (pipe_mask & static_cast<uint16_t>(ResourcePipe::kCube))
       result |= kCoreCube;
     if (pipe_mask & static_cast<uint16_t>(ResourcePipe::kVector))
@@ -364,7 +448,14 @@ private:
       if (auto sid = GetTaskSubcore(task->stmt);
           sid && (mask == kCoreVector || task->GetSpecialWriteMask() != 0))
         mask &= kCoreCube | VectorCore(*sid);
-      task->SetCoreMask(mask & (kCoreCube | vector_mask_));
+      CoreMask narrowed = mask & active_core_mask_;
+      if (explicit_core_mask_.has_value()) {
+        ICHECK_NE(narrowed, kCoreUnassigned)
+            << "Task inside explicit core block is incompatible with its core "
+               "mask "
+            << static_cast<int>(*explicit_core_mask_) << ": " << task->stmt;
+      }
+      task->SetCoreMask(narrowed);
     }
   }
 
@@ -392,14 +483,18 @@ private:
   const std::vector<TaskNode *> &all_tasks_;
   CoreMaskAvailability availability_;
   CoreMask vector_mask_;
+  std::optional<CoreMask> explicit_core_mask_;
+  CoreMask active_core_mask_;
 };
 
-void AssignCoreMasks(std::vector<std::shared_ptr<IRStructure>> &root,
-                     const ffi::Optional<Var> &outer_sid,
-                     int num_aiv_subcores) {
+void AssignCoreMasks(
+    std::vector<std::shared_ptr<IRStructure>> &root,
+    const ffi::Optional<Var> &outer_sid, int num_aiv_subcores,
+    std::optional<CoreMask> explicit_core_mask = std::nullopt) {
   std::vector<TaskNode *> all_tasks;
   CollectAllTaskNodes(root, all_tasks);
-  CoreMaskAssigner::Assign(root, all_tasks, outer_sid, num_aiv_subcores);
+  CoreMaskAssigner::Assign(root, all_tasks, outer_sid, num_aiv_subcores,
+                           explicit_core_mask);
 }
 
 } // namespace
@@ -412,13 +507,23 @@ tvm::transform::Pass AssignCore() {
         std::move(func), "AssignCore",
         [](const TilelangKernelContext &context) {
           SBlock root = context.root;
-          if (context.outer_sid.has_value())
+          std::optional<CoreMask> explicit_core_mask;
+          if (auto value = root->annotations.Get(kExplicitCoreMask)) {
+            if (const auto *mask_imm = value.value().as<IntImmNode>()) {
+              explicit_core_mask = static_cast<CoreMask>(mask_imm->value);
+            }
+          }
+          if (context.outer_sid.has_value() &&
+              (!explicit_core_mask.has_value() ||
+               *explicit_core_mask == kCoreVector)) {
             root = SubcoreProjector::Rewrite(root, context.outer_ctx,
                                              context.outer_sid.value());
+          }
           ScheduledTIR scheduled_tir =
               DecodeScheduledTIR(root, context.outer_ctx);
           AssignCoreMasks(scheduled_tir.tree, context.outer_sid,
-                          scheduled_tir.metadata.num_aiv_subcores.value_or(2));
+                          scheduled_tir.metadata.num_aiv_subcores.value_or(2),
+                          scheduled_tir.metadata.explicit_core_mask);
           return EncodeScheduledTIR(std::move(scheduled_tir));
         });
   };

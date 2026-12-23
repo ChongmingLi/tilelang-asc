@@ -57,6 +57,7 @@ constexpr const char *kScheduleUnitStage = "stage";
 constexpr int kUnscheduledStage = -1;
 constexpr const char *kUnlimitMemoryScopes = "tl.unlimit_memory_scopes";
 constexpr const char *kVectorCount = "vector_count";
+constexpr const char *kExplicitCoreMask = "tl.explicit_core_mask";
 constexpr const char *kRootConflictHints = "tl.root_conflict_hints";
 
 inline bool IsScheduleGuardAttribute(const ffi::String &key) {
@@ -84,6 +85,8 @@ struct ScheduledTIRMetadata {
   // User-declared physical versions before MaterializeMultiBuffer; all
   // physical versions afterward.
   BufferVersionMap manual_buffer_versions;
+  // Optional per-Buffer view version counts for shared arenas.
+  BufferViewVersionMap manual_buffer_view_versions;
   // Frontend-selected physical-index strategy, consumed by PrepareMultiBuffer.
   BufferVersionModeMap buffer_version_modes;
   // Memory scopes whose scheduler capacity limit is disabled.
@@ -94,6 +97,8 @@ struct ScheduledTIRMetadata {
   bool has_buffer_aliases{false};
   // Number of AIV subcores requested by T.MixedKernel. Absent for T.Kernel.
   std::optional<int> num_aiv_subcores;
+  // Core mask pinned by an explicit T.Cube()/T.Vector() block in Sync-Only.
+  std::optional<CoreMask> explicit_core_mask;
   // Conflict declarations attached to the kernel's outermost sequence.
   ffi::Array<ffi::Any> root_conflict_hints;
 };

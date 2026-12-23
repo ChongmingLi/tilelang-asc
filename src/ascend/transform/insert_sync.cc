@@ -269,6 +269,9 @@ struct SyncPoint {
   // Explicit action sites replace the ordinary edge's single set/wait pair
   // and kernel-wide seed/drain. Physical flags still use the shared allocator.
   bool has_planned_actions{false};
+  // True when flag_iteration is an explicit modulo-N ring slot expression
+  // already proven in [0, num_versions), shared across nested loops.
+  bool is_slot_ring{false};
   // A closed local lifetime includes every seed, publication and drain.
   // Ordinary cross-iteration channels keep their kernel-wide lifetime.
   IRStructure *lifetime_begin{nullptr};
@@ -284,6 +287,14 @@ struct SyncPoint {
         num_versions(num_versions),
         flag_iteration(CalculateIterationCount(flag_loop)),
         flag_loop(flag_loop), counter_group_id(0) {}
+
+  SyncPoint(DepEdge edge, DependencyKind dependency_kind, int num_versions,
+            PrimExpr slot_expr, ControlNode *flag_loop, bool is_slot_ring)
+      : edge(std::move(edge)), dependency_kind(dependency_kind),
+        num_versions(num_versions), flag_iteration(std::move(slot_expr)),
+        flag_loop(flag_loop), counter_group_id(0), is_slot_ring(is_slot_ring) {
+    ICHECK(this->flag_iteration.defined());
+  }
 
   SyncPoint(DepEdge edge, DependencyKind dependency_kind, int num_versions,
             PrimExpr flag_iteration, ControlNode *counter_owner,
@@ -1010,10 +1021,12 @@ public:
                         std::vector<CoreMask> cores,
                         BufferVersionMap manual = {},
                         ConflictHintList root_conflicts = {},
-                        L0StorageGroups storage_groups = L0StorageGroups())
+                        L0StorageGroups storage_groups = L0StorageGroups(),
+                        BufferViewVersionMap manual_views = {})
       : storage_groups_(std::move(storage_groups)),
         multi_buffer_plan_(multi_buffer_plan), domains_(domains),
-        manual_(std::move(manual)), root_conflicts_(std::move(root_conflicts)),
+        manual_(std::move(manual)), manual_views_(std::move(manual_views)),
+        root_conflicts_(std::move(root_conflicts)),
         site_registry_(domains, std::move(cores)) {
     for (const MultiBufferInfo &info : multi_buffer_plan_.Infos()) {
       ICHECK(!info.owners.empty());
@@ -1477,12 +1490,278 @@ private:
     return lexical_domain;
   }
 
+  static std::unordered_map<const VarNode *, PrimExpr>
+  CollectBindMap(const ConstrSet &ctx, const ControlNode *loop = nullptr) {
+    std::unordered_map<const VarNode *, PrimExpr> binds;
+    if (loop != nullptr) {
+      for (const auto &child : loop->children) {
+        if (!child->IsTask())
+          continue;
+        const auto *body_task = static_cast<const TaskNode *>(child.get());
+        if (ffi::Optional<Bind> bind = GetFlatTaskBind(body_task->stmt);
+            bind.defined()) {
+          binds[bind.value()->var.get()] = bind.value()->value;
+        }
+      }
+    }
+    for (const Constr &c : ctx.constrs_) {
+      if (c.kind == Constr::kBindValue) {
+        binds[c.var.get()] = c.value;
+      } else if (c.kind == Constr::kConstr) {
+        // Also recognize guarded Bind definitions recorded as `(!guard || var
+        // == rhs)`.
+        if (const auto *or_node = c.value.as<OrNode>()) {
+          if (const auto *eq = or_node->b.as<EQNode>()) {
+            if (const auto *v = eq->a.as<VarNode>()) {
+              binds[v] = eq->b;
+            }
+          }
+        }
+      }
+    }
+    return binds;
+  }
+
+  static bool IsNonNegativeModNExpr(const PrimExpr &expr, int N) {
+    if (const auto *fm = expr.as<FloorModNode>()) {
+      if (const int64_t *c = as_const_int(fm->b); c && *c == N)
+        return true;
+    }
+    if ((N & (N - 1)) == 0) {
+      if (const auto *call = expr.as<CallNode>();
+          call && call->op.same_as(builtin::bitwise_and()) &&
+          call->args.size() == 2) {
+        if (const int64_t *m = as_const_int(call->args[1]); m && *m == N - 1)
+          return true;
+        if (const int64_t *m = as_const_int(call->args[0]); m && *m == N - 1)
+          return true;
+      }
+    }
+    return false;
+  }
+
+  static bool IsAnyModNExpr(const PrimExpr &expr, int N) {
+    if (IsNonNegativeModNExpr(expr, N))
+      return true;
+    if (const auto *tm = expr.as<ModNode>()) {
+      if (const int64_t *c = as_const_int(tm->b); c && *c == N)
+        return true;
+    }
+    return false;
+  }
+
+  static Optional<PrimExpr>
+  FindModuloSlotExpr(const PrimExpr &expr,
+                     const std::unordered_map<const VarNode *, PrimExpr> &binds,
+                     int N, int depth = 0) {
+    if (depth > 4 || !expr.defined())
+      return std::nullopt;
+    if (IsAnyModNExpr(expr, N))
+      return expr;
+    if (const auto *var = expr.as<VarNode>()) {
+      auto it = binds.find(var);
+      if (it != binds.end()) {
+        const PrimExpr &rhs = it->second;
+        if (IsAnyModNExpr(rhs, N))
+          return expr;
+        return FindModuloSlotExpr(rhs, binds, N, depth + 1);
+      }
+      return std::nullopt;
+    }
+    if (const auto *add = expr.as<AddNode>()) {
+      auto l = FindModuloSlotExpr(add->a, binds, N, depth + 1);
+      auto r = FindModuloSlotExpr(add->b, binds, N, depth + 1);
+      if (l.defined() && !r.defined())
+        return l;
+      if (r.defined() && !l.defined())
+        return r;
+      if (l.defined() && r.defined() &&
+          ffi::StructuralEqual()(l.value(), r.value()))
+        return l;
+      return std::nullopt;
+    }
+    if (const auto *mul = expr.as<MulNode>()) {
+      auto l = FindModuloSlotExpr(mul->a, binds, N, depth + 1);
+      auto r = FindModuloSlotExpr(mul->b, binds, N, depth + 1);
+      if (l.defined() && !r.defined())
+        return l;
+      if (r.defined() && !l.defined())
+        return r;
+      return std::nullopt;
+    }
+    if (const auto *cast_node = expr.as<CastNode>()) {
+      return FindModuloSlotExpr(cast_node->value, binds, N, depth + 1);
+    }
+    return std::nullopt;
+  }
+
+  static bool ExprContainsBufferLoad(const PrimExpr &expr) {
+    bool found = false;
+    PostOrderVisit(expr, [&](const ObjectRef &node) {
+      if (node.as<BufferLoadNode>() != nullptr)
+        found = true;
+    });
+    return found;
+  }
+
+  Optional<PrimExpr> ExtractTaskRingSlot(const TaskNode *task,
+                                         const ControlNode *loop,
+                                         const Var &storage, int N) const {
+    auto binds = CollectBindMap(task->outer_ctx, loop);
+    Optional<PrimExpr> slot;
+    auto inspect = [&](const std::vector<BufferRegion> &regions) -> bool {
+      for (const BufferRegion &region : regions) {
+        if (!region->buffer->data.same_as(storage) || region->region.empty())
+          continue;
+        // Skip unrelated non-ring views sharing the same underlying arena
+        // storage (e.g. a static bias_ub alongside pull_ring on arena.data).
+        if (ResolveManualBufferVersions(storage, region->buffer, region->buffer,
+                                        manual_, manual_views_) != N) {
+          continue;
+        }
+        Optional<PrimExpr> cand =
+            FindModuloSlotExpr(region->region[0]->min, binds, N);
+        if (!cand.defined())
+          return false;
+        if (!slot.defined()) {
+          slot = cand;
+        } else if (!ffi::StructuralEqual()(slot.value(), cand.value())) {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (!inspect(task->GetReadRegions()) || !inspect(task->GetWriteRegions()))
+      return std::nullopt;
+    return slot;
+  }
+
+  static bool
+  ExprDividesLoopVar(const PrimExpr &expr, const Var &loop_var,
+                     const std::unordered_map<const VarNode *, PrimExpr> &binds,
+                     int depth = 0) {
+    if (depth > 4 || !expr.defined())
+      return false;
+    PrimExpr resolved = expr;
+    if (const auto *v = expr.as<VarNode>()) {
+      auto it = binds.find(v);
+      if (it != binds.end())
+        return ExprDividesLoopVar(it->second, loop_var, binds, depth + 1);
+      return false;
+    }
+    bool divides = false;
+    auto uses_loop = [&](const PrimExpr &e) {
+      bool found = false;
+      PostOrderVisit(e, [&](const ObjectRef &n) {
+        if (const auto *vn = n.as<VarNode>()) {
+          if (vn == loop_var.get())
+            found = true;
+        }
+      });
+      return found;
+    };
+    PostOrderVisit(resolved, [&](const ObjectRef &n) {
+      if (divides)
+        return;
+      if (const auto *fd = n.as<FloorDivNode>()) {
+        if (const int64_t *c = as_const_int(fd->b);
+            c && *c > 1 && uses_loop(fd->a)) {
+          divides = true;
+        }
+      } else if (const auto *td = n.as<DivNode>()) {
+        if (const int64_t *c = as_const_int(td->b);
+            c && *c > 1 && uses_loop(td->a)) {
+          divides = true;
+        }
+      } else if (const auto *call = n.as<CallNode>();
+                 call && call->op.same_as(builtin::shift_right()) &&
+                 call->args.size() == 2) {
+        if (const int64_t *c = as_const_int(call->args[1]);
+            c && *c > 0 && uses_loop(call->args[0])) {
+          divides = true;
+        }
+      }
+    });
+    return divides;
+  }
+
+  Optional<PrimExpr> TryExtractManualRingSlot(const Var &storage, int N,
+                                              const TaskNode *producer,
+                                              const TaskNode *consumer,
+                                              ControlNode *loop) const {
+    if (N <= 1 || loop == nullptr)
+      return std::nullopt;
+    if (producer->GetParent() != loop || consumer->GetParent() != loop)
+      return std::nullopt;
+    auto prod_slot = ExtractTaskRingSlot(producer, loop, storage, N);
+    auto cons_slot = ExtractTaskRingSlot(consumer, loop, storage, N);
+    if (!prod_slot.defined() || !cons_slot.defined())
+      return std::nullopt;
+    if (!ffi::StructuralEqual()(prod_slot.value(), cons_slot.value()))
+      return std::nullopt;
+    if (ExprContainsBufferLoad(prod_slot.value()))
+      return std::nullopt;
+    // FloorMod(_, N) and power-of-2 bitwise_and(_, N-1) are unconditionally
+    // in [0, N); otherwise verify the range using producer->outer_ctx.
+    auto binds = CollectBindMap(producer->outer_ctx, loop);
+    // Reject sub-sampled slot expressions (e.g., (k // 8) % 2) where
+    // consecutive iterations map to the same slot; per-slot synchronization on
+    // such rings would stall consecutive iterations behind each other.
+    if (ExprDividesLoopVar(prod_slot.value(), loop->control->loop_var, binds))
+      return std::nullopt;
+    bool guaranteed_in_range = IsNonNegativeModNExpr(prod_slot.value(), N);
+    if (!guaranteed_in_range) {
+      if (const auto *v = prod_slot.value().as<VarNode>()) {
+        auto it = binds.find(v);
+        if (it != binds.end() && IsNonNegativeModNExpr(it->second, N))
+          guaranteed_in_range = true;
+      }
+    }
+    if (!guaranteed_in_range) {
+      arith::Analyzer ana;
+      producer->outer_ctx.Populate(ana);
+      if (!ana.CanProve(prod_slot.value() >= 0 &&
+                        prod_slot.value() <
+                            IntImm(prod_slot.value().dtype(), N))) {
+        return std::nullopt;
+      }
+    }
+    return prod_slot;
+  }
+
+  int ResolvePairManualVersions(const ffi::Optional<Var> &storage,
+                                const TaskNode *producer,
+                                const TaskNode *consumer) const {
+    if (!storage.has_value())
+      return 0;
+    int resolved = 0;
+    auto check_regions = [&](const std::vector<BufferRegion> &p_regs,
+                             const std::vector<BufferRegion> &c_regs) {
+      for (const BufferRegion &pr : p_regs) {
+        if (!pr->buffer->data.same_as(storage.value()))
+          continue;
+        for (const BufferRegion &cr : c_regs) {
+          if (!cr->buffer->data.same_as(storage.value()))
+            continue;
+          int v = ResolveManualBufferVersions(storage, pr->buffer, cr->buffer,
+                                              manual_, manual_views_);
+          if (v > 0)
+            resolved = resolved == 0 ? v : std::min(resolved, v);
+        }
+      }
+    };
+    check_regions(producer->GetWriteRegions(), consumer->GetReadRegions());
+    check_regions(producer->GetReadRegions(), consumer->GetWriteRegions());
+    check_regions(producer->GetWriteRegions(), consumer->GetWriteRegions());
+    return resolved;
+  }
+
   std::vector<SyncPoint>
   CollectSyncPoints(const std::vector<IRStructure *> &nodes,
                     ControlNode *loop) {
     std::vector<DepInfo> deps =
         AnalyzeDependencies(nodes, loop, manual_, multi_buffer_owners_,
-                            &dependency_cache_, root_conflicts_);
+                            &dependency_cache_, root_conflicts_, manual_views_);
     if (loop != nullptr) {
       std::vector<DepInfo> directed_deps;
       directed_deps.reserve(deps.size() * 2);
@@ -1614,9 +1893,50 @@ private:
       }
 
       for (const auto &[producer, consumer] : dep.task_pairs) {
+        // Block-level T.sync_scope("manual"): exempt intra-scope pairs while
+        // still automatically synchronizing across scope boundaries.
+        int64_t p_scope = GetTaskManualSyncScope(producer->stmt);
+        int64_t c_scope = GetTaskManualSyncScope(consumer->stmt);
+        if (p_scope > 0 && p_scope == c_scope)
+          continue;
+
         if (write_clock &&
             GenerationCoversRead(dep.storage.value(), producer, consumer))
           continue;
+
+        // Per-slot manual ring synchronization already seeded/drained at kernel
+        // boundaries covers reuse across enclosing outer loops as well.
+        if (distance != 0 && dep.storage.has_value() &&
+            slot_ring_covered_pairs_.count(
+                {dep.storage.value(), producer, consumer})) {
+          continue;
+        }
+
+        int pair_distance = distance;
+        int pair_num_versions = num_versions;
+        ControlNode *pair_flag_loop = flag_loop;
+        Optional<PrimExpr> pair_slot_expr;
+        if (info == nullptr && !write_clock && dep.storage.has_value()) {
+          int pair_manual =
+              ResolvePairManualVersions(dep.storage, producer, consumer);
+          if (pair_manual > 1 && loop != nullptr) {
+            pair_slot_expr = TryExtractManualRingSlot(
+                dep.storage.value(), pair_manual, producer, consumer, loop);
+            if (pair_slot_expr.defined()) {
+              pair_num_versions = pair_manual;
+              pair_flag_loop = loop;
+              if (pair_distance > 0)
+                pair_distance = pair_manual;
+            } else {
+              pair_num_versions = dep.distance > 0 ? dep.distance : pair_manual;
+              pair_flag_loop = loop;
+            }
+          } else if (pair_manual == 0 && manual_versions > 0) {
+            // Non-ring view on a shared arena: use single-slot sync.
+            pair_num_versions = 1;
+          }
+        }
+
         int pair_domain_id =
             dependency_domain_id.has_value()
                 ? dependency_domain_id.value()
@@ -1644,17 +1964,26 @@ private:
             size_t consumer_site = site_registry_.FindSiteId(
                 SyncInsertionSiteKey{dep.cons_node, consumer, true,
                                      consumer_core, pair_domain_id});
-            DepEdge edge(producer_site, consumer_site, distance, true);
+            DepEdge edge(producer_site, consumer_site, pair_distance, true);
             if (counter_info != nullptr) {
               PrimExpr iteration = BufferLoad(counter_info->counter,
                                               {IntImm(DataType::Int(32), 0)});
-              sync_points.emplace_back(std::move(edge), dep.kind, num_versions,
-                                       iteration, counter_owner->loop,
-                                       counter_info->counter_group_id);
+              sync_points.emplace_back(
+                  std::move(edge), dep.kind, pair_num_versions, iteration,
+                  counter_owner->loop, counter_info->counter_group_id);
+            } else if (pair_slot_expr.defined()) {
+              sync_points.emplace_back(std::move(edge), dep.kind,
+                                       pair_num_versions,
+                                       pair_slot_expr.value(), pair_flag_loop,
+                                       /*is_slot_ring=*/true);
+              if (pair_distance > 0 && dep.storage.has_value()) {
+                slot_ring_covered_pairs_.insert(
+                    {dep.storage.value(), producer, consumer});
+              }
             } else {
-              sync_points.emplace_back(std::move(edge), dep.kind, num_versions,
-                                       flag_loop);
-              if (write_clock && distance == 0 &&
+              sync_points.emplace_back(std::move(edge), dep.kind,
+                                       pair_num_versions, pair_flag_loop);
+              if (write_clock && pair_distance == 0 &&
                   (producer_core != consumer_core ||
                    producer_pipe != consumer_pipe)) {
                 // A lexical intra-update event can also execute on iterations
@@ -1837,7 +2166,7 @@ private:
     for (SyncPoint &sync_point : sync_points) {
       const SyncInsertionSite &src = site_registry_.Src(sync_point);
       const SyncInsertionSite &dst = site_registry_.Dst(sync_point);
-      if (src.pipe == dst.pipe)
+      if (src.pipe == dst.pipe || sync_point.is_slot_ring)
         continue;
       bool is_innermost = loop == sync_point.flag_loop;
       int innermost_num_versions = is_innermost ? sync_point.num_versions : 1;
@@ -1892,6 +2221,18 @@ private:
         !site_registry_.UsesFlag(rhs_sync) ||
         !site_registry_.HasCompatibleFlagKind(lhs_sync, rhs_sync)) {
       return false;
+    }
+    bool lhs_cross_iter_check = lhs_sync.edge.distance > 0;
+    bool rhs_cross_iter_check = rhs_sync.edge.distance > 0;
+    if ((lhs_cross_iter_check || rhs_cross_iter_check) &&
+        lhs_sync.flag_loop == rhs_sync.flag_loop) {
+      if (lhs_sync.is_slot_ring != rhs_sync.is_slot_ring)
+        return false;
+      if (lhs_sync.is_slot_ring &&
+          !ffi::StructuralEqual()(lhs_sync.flag_iteration,
+                                  rhs_sync.flag_iteration)) {
+        return false;
+      }
     }
 
     auto by_domain = [&](const VisibleSyncPoint &visible) {
@@ -2557,6 +2898,20 @@ private:
   const MultiBufferPlan &multi_buffer_plan_;
   const EpochDomainRegistry &domains_;
   BufferVersionMap manual_;
+  BufferViewVersionMap manual_views_;
+  struct SlotRingPairKey {
+    Var storage;
+    TaskNode *producer;
+    TaskNode *consumer;
+    bool operator<(const SlotRingPairKey &other) const {
+      if (storage.get() != other.storage.get())
+        return storage.get() < other.storage.get();
+      if (producer != other.producer)
+        return producer < other.producer;
+      return consumer < other.consumer;
+    }
+  };
+  std::set<SlotRingPairKey> slot_ring_covered_pairs_;
   MultiBufferOwnerMap multi_buffer_owners_;
   ConflictHintList root_conflicts_;
   SyncSiteRegistry site_registry_;
@@ -2579,6 +2934,10 @@ struct CrossCoreFlagReservation {
   // every mode. Dynamic expressions contribute the ConstIntBound inferred
   // from their enclosing loops.
   std::vector<std::pair<int64_t, int64_t>> explicit_id_ranges;
+  // Inclusive ranges of intra-core flag IDs used explicitly (e.g. inside
+  // T.sync_scope("manual")), keyed by hard_event string ("MTE2_V", etc.).
+  std::map<std::string, std::vector<std::pair<int64_t, int64_t>>>
+      explicit_intra_core_id_ranges;
   bool has_unbounded_id{false};
 };
 
@@ -2608,6 +2967,24 @@ public:
 
 private:
   void VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(tl::ascend_set_flag()) ||
+        op->op.same_as(tl::ascend_wait_flag())) {
+      if (op->args.size() == 2) {
+        if (const auto *event = op->args[0].as<StringImmNode>()) {
+          const PrimExpr &flag_id = op->args[1];
+          arith::Analyzer analyzer;
+          GetConstrSet().Populate(analyzer);
+          arith::ConstIntBound bound = analyzer.const_int_bound(flag_id);
+          if (bound->min_value != arith::ConstIntBound::kNegInf &&
+              bound->max_value != arith::ConstIntBound::kPosInf &&
+              bound->min_value <= bound->max_value &&
+              bound->max_value - bound->min_value < 8) {
+            reservation_.explicit_intra_core_id_ranges[event->value]
+                .emplace_back(bound->min_value, bound->max_value);
+          }
+        }
+      }
+    }
     if (op->op.same_as(tl::ascend_cross_core_set_flag()) ||
         op->op.same_as(tl::ascend_cross_core_wait_flag())) {
       ICHECK_EQ(op->args.size(), 3)
@@ -2668,6 +3045,49 @@ public:
 
     std::map<std::string, int> required_ids;
     std::map<std::string, int> next_intra_core_id;
+    std::map<std::string, std::array<bool, kIntraCoreFlagLimit>>
+        intra_core_slots;
+    auto init_intra_slots = [&](const std::string &domain,
+                                const std::string &hard_event) {
+      auto [it, inserted] = intra_core_slots.emplace(
+          domain, std::array<bool, kIntraCoreFlagLimit>{});
+      if (!inserted)
+        return;
+      auto exp_it =
+          cross_core_flag_reservation_.explicit_intra_core_id_ranges.find(
+              hard_event);
+      if (exp_it ==
+          cross_core_flag_reservation_.explicit_intra_core_id_ranges.end())
+        return;
+      for (const auto &[lo, hi] : exp_it->second) {
+        for (int64_t id = lo; id <= hi; ++id) {
+          if (id >= 0 && id < kIntraCoreFlagLimit)
+            it->second[id] = true;
+        }
+      }
+    };
+    auto allocate_intra_range = [&](const std::string &domain,
+                                    const std::string &hard_event,
+                                    int width) -> int {
+      init_intra_slots(domain, hard_event);
+      auto &slots = intra_core_slots[domain];
+      for (int base = 0; base + width <= kIntraCoreFlagLimit; ++base) {
+        bool ok = true;
+        for (int offset = 0; offset < width; ++offset)
+          ok &= !slots[base + offset];
+        if (ok) {
+          for (int offset = 0; offset < width; ++offset)
+            slots[base + offset] = true;
+          next_intra_core_id[domain] =
+              std::max(next_intra_core_id[domain], base + width);
+          return base;
+        }
+      }
+      int spill_base =
+          std::max(kIntraCoreFlagLimit, next_intra_core_id[domain]);
+      next_intra_core_id[domain] = spill_base + width;
+      return spill_base;
+    };
     bool needs_cross_core_flag = false;
     for (size_t index = 0; index < sync_points_.size(); ++index) {
       const SyncPoint &sync_point = sync_points_[index];
@@ -2825,12 +3245,14 @@ public:
               for (int offset = 0; offset < sync_point.num_versions; ++offset)
                 cross_core_slots[sid][base_id + offset] = true;
         } else {
-          base_id = next_intra_core_id[domain];
+          std::string hard_event =
+              GetHardEvent(site_registry_.Src(sync_point).pipe,
+                           site_registry_.Dst(sync_point).pipe);
+          base_id =
+              allocate_intra_range(domain, hard_event, sync_point.num_versions);
         }
         allocations_.emplace_back(index, sync_point.num_versions, cross_iter,
                                   base_id);
-        if (!cross_core)
-          next_intra_core_id[domain] += sync_point.num_versions;
       }
     }
 
@@ -3153,7 +3575,16 @@ private:
     std::vector<Stmt> statements;
     if (src.core == dst.core) {
       for (const PrimExpr &iteration : iterations) {
-        PrimExpr id = MakeFlagEventId(iteration, num_versions, base);
+        PrimExpr id;
+        if (point.is_slot_ring) {
+          DataType dtype = iteration.dtype();
+          PrimExpr bounded = floormod(iteration, IntImm(dtype, num_versions)) +
+                             IntImm(dtype, base);
+          id = dtype == DataType::Int(32) ? bounded
+                                          : cast(DataType::Int(32), bounded);
+        } else {
+          id = MakeFlagEventId(iteration, num_versions, base);
+        }
         statements.push_back(set ? MakeAscendSetFlag(event, id)
                                  : MakeAscendWaitFlag(event, id));
       }
@@ -3386,24 +3817,36 @@ SBlock InsertKernelSync(const Stmt &kernel_body, ScheduledTIR scheduled_tir) {
   CoreMask vector_mask = VectorCoreMask(num_aiv_subcores);
   L0StorageGroups groups(
       CollectL0SFBindings(scheduled_tir.metadata.kernel_root));
+  BufferVersionMap manual_buffer_versions =
+      ExpandL0StorageGroupValues(scheduled_tir.metadata.manual_buffer_versions,
+                                 groups, "manual multi-buffer versions");
   MultiBufferPlan multi_buffer_plan =
       ReadMultiBufferPlan(root, scheduled_tir.metadata.buffer_versions, groups);
   std::vector<TaskNode *> tasks;
   CollectAllTaskNodes(root, tasks);
+  std::optional<CoreMask> explicit_core_mask =
+      scheduled_tir.metadata.explicit_core_mask;
+  CoreMask allowed_mask = explicit_core_mask.value_or(kCoreCube | vector_mask);
   bool split_subcores = false;
   for (TaskNode *task : tasks) {
     CoreMask mask = task->GetCoreMask();
     ICHECK_NE(mask, kCoreUnassigned)
         << "InsertSync requires ResolveCore to assign every T.Task";
-    ICHECK_EQ(mask & (kCoreCube | vector_mask), mask)
-        << "Task core mask includes an AIV absent from this kernel";
+    ICHECK_EQ(mask & allowed_mask, mask)
+        << "Task core mask includes a core absent from this kernel";
     CoreMask vectors = mask & kCoreVector;
     split_subcores |= vectors != kCoreUnassigned && vectors != vector_mask;
   }
   // Uniform AIV work shares one synchronization stream and one IR body.
   // Only kernels with subcore-specific masks need separate AIV streams.
   std::vector<CoreMask> cores;
-  if (split_subcores) {
+  if (explicit_core_mask.has_value()) {
+    if (*explicit_core_mask == kCoreVector && split_subcores) {
+      cores = {kCoreVector0, kCoreVector1};
+    } else {
+      cores = {*explicit_core_mask};
+    }
+  } else if (split_subcores) {
     for (CoreMask core : kConcreteCores)
       if (HasCore(kCoreCube | vector_mask, core))
         cores.push_back(core);
@@ -3411,10 +3854,10 @@ SBlock InsertKernelSync(const Stmt &kernel_body, ScheduledTIR scheduled_tir) {
     cores = {vector_mask, kCoreCube};
   }
   EpochDomainRegistry domains(root, multi_buffer_plan);
-  SyncAnalyzer analyzer(multi_buffer_plan, domains, std::move(cores),
-                        scheduled_tir.metadata.manual_buffer_versions,
-                        std::move(scheduled_tir.metadata.root_conflict_hints),
-                        groups);
+  SyncAnalyzer analyzer(
+      multi_buffer_plan, domains, std::move(cores), manual_buffer_versions,
+      std::move(scheduled_tir.metadata.root_conflict_hints), groups,
+      scheduled_tir.metadata.manual_buffer_view_versions);
   scheduled_tir.metadata.root_conflict_hints = {};
   analyzer.Analyze(root);
   analyzer.ValidateSyncPoints();

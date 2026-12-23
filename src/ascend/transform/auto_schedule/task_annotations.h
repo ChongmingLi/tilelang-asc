@@ -51,6 +51,7 @@ struct TaskMetadata {
   std::optional<int64_t> latency;
   std::optional<int64_t> ii;
   std::optional<CoreMask> core_mask;
+  std::optional<int64_t> manual_sync_scope;
 };
 
 namespace task_metadata_detail {
@@ -90,6 +91,17 @@ inline std::optional<int> GetTaskSubcore(const Stmt &stmt) {
   return std::nullopt;
 }
 
+inline int64_t GetTaskManualSyncScope(const Stmt &stmt) {
+  const auto *marker = stmt.as<AttrStmtNode>();
+  if (!marker)
+    return 0;
+  auto metadata = task_metadata_detail::CopyTaskMetadata(marker->node);
+  if (auto value = metadata.Get("manual_sync_scope")) {
+    return value.value().cast<Integer>()->value;
+  }
+  return 0;
+}
+
 // Parse recognized task metadata from the structured node payload. Legacy
 // scalar payloads carry no metadata.
 inline TaskMetadata ParseTaskMetadata(const ffi::Any &node) {
@@ -99,7 +111,8 @@ inline TaskMetadata ParseTaskMetadata(const ffi::Any &node) {
     return result;
   for (const auto &[key_any, value_any] : *map) {
     ffi::String key = key_any.cast<ffi::String>();
-    if (key != "latency" && key != "ii" && key != "core_mask")
+    if (key != "latency" && key != "ii" && key != "core_mask" &&
+        key != "manual_sync_scope")
       continue;
     const auto *value =
         task_metadata_detail::RequireConstantTaskMetadataInt(value_any, key);
@@ -109,6 +122,10 @@ inline TaskMetadata ParseTaskMetadata(const ffi::Any &node) {
     } else if (key == "ii") {
       ICHECK_GT(value->value, 0) << "T.Task ii must be positive";
       result.ii = value->value;
+    } else if (key == "manual_sync_scope") {
+      ICHECK_GE(value->value, 0)
+          << "T.Task manual_sync_scope must be non-negative";
+      result.manual_sync_scope = value->value;
     } else {
       ICHECK_GT(value->value, 0)
           << "T.Task core_mask must select at least one Ascend core";
@@ -142,6 +159,11 @@ inline ffi::Any MergeTaskMetadata(const TaskMetadata &metadata,
     ICHECK(IsValidCoreMask(metadata.core_mask.value()));
     result.Set("core_mask",
                IntImm(DataType::Int(64), metadata.core_mask.value()));
+  }
+  if (metadata.manual_sync_scope.has_value()) {
+    ICHECK_GE(metadata.manual_sync_scope.value(), 0);
+    result.Set("manual_sync_scope",
+               IntImm(DataType::Int(64), metadata.manual_sync_scope.value()));
   }
   return result;
 }

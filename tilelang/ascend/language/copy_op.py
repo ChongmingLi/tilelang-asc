@@ -340,6 +340,7 @@ def copy(  # noqa: A001
         return remote_copy(src, dst)
     if isinstance(dst_ref, comm._Remote):
         raise NotImplementedError("Remote MTE3 stores are not enabled")
+    src, dst = src_ref, dst_ref
     if isinstance(src, tirx.Buffer) and isinstance(dst, tirx.Buffer):
         src_elems = prod(src.shape)
         dst_elems = prod(dst.shape)

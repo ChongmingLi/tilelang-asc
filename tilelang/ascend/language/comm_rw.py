@@ -164,9 +164,11 @@ def mapped_copy(ref, local, *, read, l2_cache_ctrl):
         raise ValueError("Mapped UB_MEM needs 32-byte aligned addresses and size")
     # Model the remote allocation as its own fixed-size tile. The signed
     # displacement selects a rank, and is not an index into the local tile.
+    # Keep the caller's UB BufferRegion directly so sync/dependency analysis
+    # preserves logical view identity (e.g. pull_ring / return_ring) and slot
+    # index expressions.
     delta = ref.offsets[ref.peer]
     gm = tirx.decl_buffer((count,), "uint8", data=ref.region.buffer.data, elem_offset=tirx.Cast("int64", start) + delta)
-    ub = tirx.decl_buffer((count,), "uint8", data=local.buffer.data, elem_offset=ub_start)
     if read:
-        return copy(gm, ub, l2_cache_ctrl=l2_cache_ctrl)
-    return copy(ub, gm, l2_cache_ctrl=l2_cache_ctrl)
+        return copy(gm, local, l2_cache_ctrl=l2_cache_ctrl)
+    return copy(local, gm, l2_cache_ctrl=l2_cache_ctrl)

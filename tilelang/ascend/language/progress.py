@@ -5,14 +5,35 @@ schedule owns the lifetime and uniqueness of each slot and reserves event 7
 for these short, balanced producer/consumer handoffs.
 """
 
-from tvm import arith, tirx
+import itertools
+
+from tvm import arith, ir, tirx
 from tvm.script import tirx as _T
 from tvm.script.ir_builder import tirx as ib
 
+from tilelang.utils.language import to_buffer_region, to_tile_region
 from . import _communication as impl, comm_rw
 from .mode import set_atomic, set_atomic_none
-from .sync import ascend_set_flag, ascend_wait_flag
 from .allocate import alloc_shared
+
+_TOKEN_COUNTER = itertools.count(1)
+
+
+class _SyncToken(str):
+    """Compile-time acquire token returned by ``T.wait_until``.
+
+    Subclasses ``str`` so standalone ``T.wait_until(...)`` statements do not
+    trigger unused-return warnings in the eager TIR builder.
+    """
+
+    token_id: int
+    core_hint: int
+
+    def __new__(cls, token_id: int, core_hint: int = 0):
+        obj = super().__new__(cls, f"sync_token_{token_id}")
+        obj.token_id = token_id
+        obj.core_hint = core_hint
+        return obj
 
 
 def _op(name, dtype, *args):
@@ -31,12 +52,17 @@ def _word(x, dtype):
 
 
 def _handoff(event):
-    _T.evaluate(ascend_set_flag(event, 7))
-    _T.evaluate(ascend_wait_flag(event, 7))
+    ann = {"tl.ascend.progress_handoff": tirx.IntImm("int32", 1)}
+    _T.evaluate(tirx.Call("void", tirx.op.Op.get("tl.ascend_set_flag"), [tirx.StringImm(event), tirx.IntImm("int32", 7)], ann))
+    _T.evaluate(tirx.Call("void", tirx.op.Op.get("tl.ascend_wait_flag"), [tirx.StringImm(event), tirx.IntImm("int32", 7)], ann))
 
 
-def _dsb(ub=False):
-    _T.evaluate(_op("data_barrier", "void", int(ub)))
+def _dsb(ub=False, annotations=None):
+    op = tirx.op.Op.get("tl.ascend_data_barrier")
+    if annotations:
+        _T.evaluate(tirx.Call("void", op, [tirx.IntImm("int32", int(ub))], annotations))
+    else:
+        _T.evaluate(_op("data_barrier", "void", int(ub)))
 
 
 def _control(src, scope):
@@ -61,7 +87,12 @@ def atomic_load(src, memory_order="seq_cst", *, scope="device"):
 
 
 def wait_until(src, target, cond="ge", *, scope="device"):
-    """Wait for one exact epoch or a monotonic progress counter, then order payload reads."""
+    """Wait for one exact epoch or a monotonic progress counter, then order payload reads.
+
+    Returns a compile-time synchronization token that may optionally be passed
+    to ``T.consume_token(buf, token)`` to scope automatic synchronization strictly
+    to the protected buffer(s) without blocking unrelated local prefetches.
+    """
     dtype, ptr = _control(src, scope)
     exact = dtype == "uint64"
     if cond != ("eq" if exact else "ge"):
@@ -71,8 +102,42 @@ def wait_until(src, target, cond="ge", *, scope="device"):
         _T.evaluate(impl._call("v3_poll", "void", ptr, target))
     else:
         _T.evaluate(_op("wait_control", "void", int(not exact), target, ptr))
-    _dsb()
+    tok_id = next(_TOKEN_COUNTER)
+    core_hint = 1 if scope == "window" else 0
+    ann = {
+        "tl.ascend.memory_order": tirx.IntImm("int32", 1),
+        "tl.ascend.sync_token_id": tirx.IntImm("int32", tok_id),
+    }
+    if core_hint:
+        ann["tl.ascend.core_hint"] = tirx.IntImm("int32", core_hint)
+    _dsb(annotations=ann)
     _handoff("S_MTE2")
+    return _T.meta_var(_SyncToken(tok_id, core_hint))
+
+
+def consume_token(buf, token):
+    """Bind subsequent reads of ``buf`` to an acquire ``token`` from ``T.wait_until``.
+
+    Zero runtime overhead: establishes an exact SSA acquire dependency edge in
+    ``InsertSync`` and is erased before codegen.
+    """
+    tok = impl._unwrap(token)
+    if not isinstance(tok, _SyncToken):
+        raise TypeError("T.consume_token expects a token returned by T.wait_until")
+    raw = impl._unwrap(buf)
+    region = to_buffer_region(raw)
+    ann = {}
+    if tok.core_hint:
+        ann["tl.ascend.core_hint"] = tirx.IntImm("int32", tok.core_hint)
+    _T.evaluate(
+        tirx.Call(
+            "handle",
+            ir.Op.get("tl.ascend_consume_token"),
+            [tirx.IntImm("int32", tok.token_id), to_tile_region(region, "w")],
+            ann,
+        )
+    )
+    return _T.meta_var(raw)
 
 
 def _send_delta(scratch, gm):
@@ -93,9 +158,10 @@ def atomic_store(dst, src, memory_order="seq_cst"):
     if memory_order != "release":
         raise ValueError("Ascend epoch stores require explicit memory_order='release'")
     epoch = impl._integer(src, "uint64", "epoch", 1, 2**64 - 1)
+    release_ann = {"tl.ascend.memory_order": tirx.IntImm("int32", 2)}
     if not isinstance(dst, comm_rw.MappedRegion):
         ptr = _word(dst, "uint64")
-        _dsb()
+        _dsb(annotations=release_ann)
         _T.evaluate(_op("control_store", "void", ptr, epoch))
         return
     a = arith.Analyzer()
@@ -106,7 +172,7 @@ def atomic_store(dst, src, memory_order="seq_cst"):
     # A mapped store also runs on S. Join this core's MTE3 before issuing
     # the 64-bit exchange. An 8-byte DMA alone would not prove atomicity.
     _handoff("MTE3_S")
-    _dsb()
+    _dsb(annotations=release_ann)
     # Keep the displacement as a load in the expression tree. Putting a
     # nested load in a synthetic buffer's elem_offset loses the UB view's
     # own nonzero element offset when the address is flattened.
@@ -128,8 +194,9 @@ def atomic_add(dst, value, memory_order=None, return_prev=False, annotations=Non
     _word(counter, "uint32")
     if isinstance(value, bool) or not isinstance(value, (int, tirx.IntImm)) or not 0 < int(value) < 2**31:
         raise ValueError("Expected a positive static int32 delta")
+    release_ann = {"tl.ascend.memory_order": tirx.IntImm("int32", 2)}
     if annotations is None or annotations == {}:
-        _dsb()
+        _dsb(annotations=release_ann)
         _T.evaluate(ordinary_add(counter, tirx.const(int(value), "uint32")))
         return
     if annotations != {"engine": "mte3"}:
@@ -142,7 +209,7 @@ def atomic_add(dst, value, memory_order=None, return_prev=False, annotations=Non
     if not a.can_prove((buf.elem_offset + i) % 2 == 0) or a.can_prove(i + 1 >= buf.shape[0]):
         raise ValueError("MTE3 progress requires an aligned uint32 pair")
     gm = tirx.decl_buffer((8,), "uint8", data=buf.data, elem_offset=(buf.elem_offset + i) * 4)
-    _dsb()
+    _dsb(annotations=release_ann)
     scratch = alloc_shared((8,), "int32")
     for j in range(8):
         ib.buffer_store(scratch, tirx.const(int(value) if j == 0 else 0, "int32"), [j])

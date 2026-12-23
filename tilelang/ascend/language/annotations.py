@@ -237,10 +237,13 @@ def annotate_manual_multi_buffer(*items):
         return n
 
     _buffer_versions_map = {}
+    _buffer_view_versions_map = {}
     for item in items:
         if isinstance(item, dict):
             for buffer, num_versions in item.items():
-                _buffer_versions_map[buffer.data] = _as_count(num_versions, buffer)
+                count = _as_count(num_versions, buffer)
+                _buffer_versions_map[buffer.data] = max(_buffer_versions_map.get(buffer.data, 0), count)
+                _buffer_view_versions_map[buffer] = count
             continue
         buffer = item
         shape0 = buffer.shape[0]
@@ -249,8 +252,13 @@ def annotate_manual_multi_buffer(*items):
                 f"annotate_manual_multi_buffer needs a constant leading (version) dimension "
                 f"to infer N for buffer {buffer}; pass {{buffer: N}} to specify it explicitly"
             )
-        _buffer_versions_map[buffer.data] = _as_count(shape0, buffer)
-    return sblock_attr({"tl.manual_multi_buffer": _buffer_versions_map})
+        count = _as_count(shape0, buffer)
+        _buffer_versions_map[buffer.data] = max(_buffer_versions_map.get(buffer.data, 0), count)
+        _buffer_view_versions_map[buffer] = count
+    annotations = {"tl.manual_multi_buffer": _buffer_versions_map}
+    if _buffer_view_versions_map:
+        annotations["tl.manual_multi_buffer_views"] = _buffer_view_versions_map
+    return sblock_attr(annotations)
 
 
 def annotate_unlimit_memory(*scopes: str):

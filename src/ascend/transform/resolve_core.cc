@@ -72,13 +72,13 @@ const char *CoreMaskName(CoreMask core_mask) {
 // candidate mask.
 class CoreMaskResolver {
 public:
-  static void Resolve(const std::vector<std::shared_ptr<IRStructure>> &root,
-                      const std::vector<TaskNode *> &all_tasks,
-                      const MultiBufferPlan &plan,
-                      const ffi::Optional<Var> &outer_sid,
-                      int num_aiv_subcores) {
+  static void
+  Resolve(const std::vector<std::shared_ptr<IRStructure>> &root,
+          const std::vector<TaskNode *> &all_tasks, const MultiBufferPlan &plan,
+          const ffi::Optional<Var> &outer_sid, int num_aiv_subcores,
+          std::optional<CoreMask> explicit_core_mask = std::nullopt) {
     CoreMaskResolver resolver(root, all_tasks, plan, outer_sid,
-                              num_aiv_subcores);
+                              num_aiv_subcores, explicit_core_mask);
     resolver.Run();
   }
 
@@ -128,12 +128,19 @@ private:
   CoreMaskResolver(const std::vector<std::shared_ptr<IRStructure>> &root,
                    const std::vector<TaskNode *> &all_tasks,
                    const MultiBufferPlan &plan,
-                   const ffi::Optional<Var> &outer_sid, int num_aiv_subcores)
+                   const ffi::Optional<Var> &outer_sid, int num_aiv_subcores,
+                   std::optional<CoreMask> explicit_core_mask)
       : root_(root), all_tasks_(all_tasks), plan_(plan),
         epoch_domains_(root, plan), availability_(all_tasks),
-        active_core_mask_(kCoreCube | VectorCoreMask(num_aiv_subcores)) {
-    if (outer_sid.has_value())
-      availability_.SetExternalVarCoreMask(outer_sid.value(), kCoreVector);
+        explicit_core_mask_(explicit_core_mask),
+        active_core_mask_(explicit_core_mask.value_or(
+            kCoreCube | VectorCoreMask(num_aiv_subcores))) {
+    if (outer_sid.has_value() &&
+        (!explicit_core_mask_.has_value() ||
+         (*explicit_core_mask_ & kCoreVector) != kCoreUnassigned)) {
+      availability_.SetExternalVarCoreMask(outer_sid.value(),
+                                           active_core_mask_ & kCoreVector);
+    }
     RegisterStorageEpochGuards();
     RefineCandidateCoreMasks();
     for (TaskNode *task : all_tasks_) {
@@ -588,13 +595,21 @@ private:
       CoreMask available = candidate_masks_.at(task);
       ICHECK_NE(available, kCoreUnassigned)
           << "ResolveCore stored an empty candidate mask";
-      CoreMask fallback = available & kCoreVector;
-      if ((has_cube_core && HasCore(available, kCoreCube)) ||
-          fallback == kCoreUnassigned)
-        fallback = kCoreCube;
-      if (auto sid = GetTaskSubcore(task->stmt);
-          sid && HasCore(available, VectorCore(*sid)))
-        fallback = VectorCore(*sid);
+      CoreMask fallback = kCoreUnassigned;
+      if (explicit_core_mask_.has_value()) {
+        fallback = available & *explicit_core_mask_;
+        if (auto sid = GetTaskSubcore(task->stmt);
+            sid && HasCore(fallback, VectorCore(*sid)))
+          fallback = VectorCore(*sid);
+      } else {
+        fallback = available & kCoreVector;
+        if ((has_cube_core && HasCore(available, kCoreCube)) ||
+            fallback == kCoreUnassigned)
+          fallback = kCoreCube;
+        if (auto sid = GetTaskSubcore(task->stmt);
+            sid && HasCore(available, VectorCore(*sid)))
+          fallback = VectorCore(*sid);
+      }
       RequireExecution(task, {fallback});
     }
   }
@@ -604,6 +619,7 @@ private:
   const MultiBufferPlan &plan_;
   EpochDomainRegistry epoch_domains_;
   CoreMaskAvailability availability_;
+  std::optional<CoreMask> explicit_core_mask_;
   CoreMask active_core_mask_;
   std::unordered_map<const TaskNode *, CoreMask> candidate_masks_;
   std::unordered_map<const TaskNode *, CoreDemand> execution_demands_;
@@ -616,16 +632,19 @@ private:
   SpecialRegisterDemandMap special_writer_demand_;
 };
 
-void ResolveCoreMasks(std::vector<std::shared_ptr<IRStructure>> &root,
-                      const BufferVersionMap &buffer_versions,
-                      const ffi::Optional<Var> &outer_sid,
-                      const L0StorageGroups &groups, int num_aiv_subcores) {
+void ResolveCoreMasks(
+    std::vector<std::shared_ptr<IRStructure>> &root,
+    const BufferVersionMap &buffer_versions,
+    const ffi::Optional<Var> &outer_sid, const L0StorageGroups &groups,
+    int num_aiv_subcores,
+    std::optional<CoreMask> explicit_core_mask = std::nullopt) {
   std::vector<TaskNode *> all_tasks;
   CollectAllTaskNodes(root, all_tasks);
   // PrepareMultiBuffer persists the chosen counters and active guards on owner
   // loops; reconstruct exactly that plan instead of recomputing it here.
   MultiBufferPlan plan = ReadMultiBufferPlan(root, buffer_versions, groups);
-  CoreMaskResolver::Resolve(root, all_tasks, plan, outer_sid, num_aiv_subcores);
+  CoreMaskResolver::Resolve(root, all_tasks, plan, outer_sid, num_aiv_subcores,
+                            explicit_core_mask);
 }
 
 } // namespace
@@ -643,7 +662,8 @@ tvm::transform::Pass ResolveCore() {
                            scheduled_tir.metadata.buffer_versions,
                            context.outer_sid,
                            L0StorageGroups(CollectL0SFBindings(context.root)),
-                           scheduled_tir.metadata.num_aiv_subcores.value_or(2));
+                           scheduled_tir.metadata.num_aiv_subcores.value_or(2),
+                           scheduled_tir.metadata.explicit_core_mask);
           return EncodeScheduledTIR(std::move(scheduled_tir));
         });
   };

@@ -98,14 +98,29 @@ private:
     auto it = buffer_remap_.find(buffer);
     if (it != buffer_remap_.end())
       return (*it).second;
-    auto var_it = vmap_.find(buffer->data);
-    if (var_it == vmap_.end())
+    Var new_data = buffer->data;
+    if (auto var_it = vmap_.find(buffer->data); var_it != vmap_.end()) {
+      if (const auto *data = (*var_it).second.as<VarNode>()) {
+        new_data = GetRef<Var>(data);
+      }
+    }
+    PrimExpr new_elem_offset = VisitExpr(buffer->elem_offset);
+    Array<PrimExpr> new_shape =
+        buffer->shape.Map([this](const PrimExpr &e) { return VisitExpr(e); });
+    Array<PrimExpr> new_strides =
+        buffer->strides.Map([this](const PrimExpr &e) { return VisitExpr(e); });
+    if (new_data.same_as(buffer->data) &&
+        new_elem_offset.same_as(buffer->elem_offset) &&
+        new_shape.same_as(buffer->shape) &&
+        new_strides.same_as(buffer->strides)) {
       return buffer;
-    const auto *data = (*var_it).second.as<VarNode>();
-    if (data == nullptr)
-      return buffer;
+    }
     Buffer new_buffer = buffer;
-    new_buffer.CopyOnWrite()->data = GetRef<Var>(data);
+    BufferNode *n = new_buffer.CopyOnWrite();
+    n->data = std::move(new_data);
+    n->elem_offset = std::move(new_elem_offset);
+    n->shape = std::move(new_shape);
+    n->strides = std::move(new_strides);
     buffer_remap_[buffer] = new_buffer;
     return new_buffer;
   }
@@ -468,7 +483,8 @@ private:
                 Min(op->min + op->extent - loop_step,
                     op->loop_var -
                         loop_step * (static_cast<int>(stage) - min_stage))));
-        body.push_back(Substitute(std::move(lowered), clamped_substitution));
+        body.push_back(
+            SubstituteLetVars(std::move(lowered), clamped_substitution));
         continue;
       }
 
@@ -478,8 +494,8 @@ private:
         condition = op->loop_var < op->min + op->extent;
       if (stage == max_stage)
         condition = op->loop_var >= op->min;
-      body.push_back(
-          Substitute(IfThenElse(condition, std::move(lowered)), substitution));
+      body.push_back(SubstituteLetVars(
+          IfThenElse(condition, std::move(lowered)), substitution));
     }
 
     PrimExpr extent = op->extent;
@@ -762,12 +778,30 @@ tvm::transform::Pass LowerScheduledTIR() {
   using namespace tirx::transform;
   auto pass_func = [](PrimFunc func, const IRModule &,
                       const tvm::transform::PassContext &) -> PrimFunc {
+    bool has_explicit_core_roots = false;
     func = RewriteTilelangKernels(
         std::move(func), "LowerScheduledTIR",
-        [](const TilelangKernelContext &context) {
+        [&](const TilelangKernelContext &context) {
           SBlock root = context.root;
           ScheduledTIR scheduled_tir =
               DecodeScheduledTIR(root, context.outer_ctx);
+          if (scheduled_tir.metadata.explicit_core_mask.has_value()) {
+            has_explicit_core_roots = true;
+            CoreMask emask = scheduled_tir.metadata.explicit_core_mask.value();
+            Optional<Stmt> core_body = LowerCore(
+                root->body, emask, /*allow_shared_scalar_stream=*/true,
+                context.outer_sid);
+            SBlockNode *writer = root.CopyOnWrite();
+            Map<String, ffi::Any> annotations = writer->annotations;
+            annotations.erase(kExplicitCoreMask);
+            annotations.erase(kBufferAliasMap);
+            annotations.erase(kAivStorageMap);
+            annotations.erase(kSplitSubcores);
+            annotations.erase(kVectorCount);
+            writer->annotations = std::move(annotations);
+            writer->body = core_body.value_or(Evaluate(0));
+            return root;
+          }
           int vector_count =
               scheduled_tir.metadata.num_aiv_subcores.value_or(2);
           Optional<BufferAliasMap> aliases;
@@ -800,7 +834,9 @@ tvm::transform::Pass LowerScheduledTIR() {
           return root;
         });
     Stmt body = ReNestAttrStmts(func->body);
-    func.CopyOnWrite()->body = MixedKernelSidRelocator::Relocate(body);
+    func.CopyOnWrite()->body = has_explicit_core_roots
+                                   ? std::move(body)
+                                   : MixedKernelSidRelocator::Relocate(body);
     return func;
   };
   return CreatePrimFuncPass(pass_func, 0, "tl.LowerScheduledTIR", {});

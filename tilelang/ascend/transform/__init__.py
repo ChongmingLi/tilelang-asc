@@ -146,6 +146,11 @@ def AutoSchedule():
     return _ffi_api.AutoSchedule()  # type: ignore
 
 
+def FreezeScheduleOrder():
+    """Freeze program order (stage 0) for order-preserving Sync-Only mode."""
+    return _ffi_api.FreezeScheduleOrder()  # type: ignore
+
+
 def AssignCore():
     """Annotate each scheduled task with its widest legal AIV/AIC mask."""
     return _ffi_api.AssignCore()  # type: ignore

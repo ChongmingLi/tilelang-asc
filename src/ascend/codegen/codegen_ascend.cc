@@ -802,6 +802,9 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     name_supply_->ReserveName("tl_dist_context");
     for (size_t i = 0; i < f->params.size(); ++i)
       distributed_param_index_[f->params[i].get()] = i;
+    if (f->HasNonzeroAttr("tl.distributed.auto_sync")) {
+      preamble_stream_ << "#define TL_V3_SYNC_MANAGED 1\n";
+    }
     if (mc2) {
       ICHECK(mc2.value() == "aicpu_ts" || mc2.value() == "ccu");
       ICHECK(has_vector || !reads_sid || has_one_sid_binding)

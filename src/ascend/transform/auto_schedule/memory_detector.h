@@ -1198,6 +1198,82 @@ private:
       return;
     }
 
+    if (op->op.same_as(tl::ascend_consume_token())) {
+      // Compile-time acquire token consumer only establishes logical RAW
+      // dependencies; it never physically overwrites on-chip storage.
+      if (mode_ == AccessMode::kPhysical)
+        return;
+      StmtExprVisitor::VisitExpr_(op);
+      return;
+    }
+
+    // Distributed communication descriptors & completion footprints.
+    if (const auto *op_node = op->op.as<OpNode>()) {
+      const std::string &op_name = op_node->name;
+      if (op_name == "tl.distributed.remote") {
+        // Remote descriptor addresses a peer rank's GM, not local GM.
+        // Visit dynamic indices/extents/peer expressions for scalar variable
+        // dependencies without recording a local buffer access.
+        if (!op->args.empty()) {
+          if (const auto *reg = op->args[0].as<CallNode>();
+              reg && reg->op.same_as(region_op) && reg->args.size() >= 2) {
+            if (const auto *load = reg->args[0].as<BufferLoadNode>()) {
+              for (const PrimExpr &index : load->indices)
+                VisitExpr(index);
+            }
+            for (size_t i = 2; i < reg->args.size(); ++i)
+              VisitExpr(reg->args[i]);
+          } else {
+            VisitExpr(op->args[0]);
+          }
+        }
+        for (size_t i = 1; i < op->args.size(); ++i)
+          VisitExpr(op->args[i]);
+        return;
+      }
+      if (op_name == "tl.distributed.v3_drain" ||
+          op_name == "tl.distributed.mc2_commit" ||
+          op_name == "tl.distributed.mc2_wait") {
+        StmtExprVisitor::VisitExpr_(op);
+        auto visit_regions = [&](const char *key) {
+          if (auto ann = op->annotations.Get(key)) {
+            for (const PrimExpr &reg : Downcast<Array<PrimExpr>>(ann.value())) {
+              VisitExpr(reg);
+            }
+          }
+        };
+        visit_regions("tl.distributed.drain_writes");
+        visit_regions("tl.distributed.drain_reads");
+        visit_regions("tl.distributed.mc2_reads");
+        visit_regions("tl.distributed.mc2_writes");
+        return;
+      }
+      if (op_name == "tl.distributed.mc2_all_gather" ||
+          op_name == "tl.distributed.mc2_all_reduce" ||
+          op_name == "tl.distributed.mc2_reduce_scatter" ||
+          op_name == "tl.distributed.mc2_all_to_all" ||
+          op_name == "tl.distributed.mc2_all_to_all_varlen" ||
+          op_name == "tl.distributed.mc2_all_to_all_v_write") {
+        // MC2 preparation only binds handles; actual GM reads/writes occur at
+        // mc2_commit and mc2_wait (recorded via annotations above). Still visit
+        // scalar index/extent arguments for variable dependencies.
+        for (const PrimExpr &arg : op->args) {
+          if (const auto *reg = arg.as<CallNode>();
+              reg && reg->op.same_as(region_op) && reg->args.size() >= 2) {
+            if (const auto *load = reg->args[0].as<BufferLoadNode>()) {
+              for (const PrimExpr &index : load->indices)
+                VisitExpr(index);
+            }
+            for (size_t i = 2; i < reg->args.size(); ++i)
+              VisitExpr(reg->args[i]);
+          } else {
+            VisitExpr(arg);
+          }
+        }
+        return;
+      }
+    }
+
     // Check for tl.region call
     if (op->op.same_as(region_op)) {
       // Handle tl.region call for memory access analysis

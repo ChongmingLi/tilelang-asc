@@ -3,7 +3,7 @@
 from tvm import tirx
 
 from . import _communication as _impl, comm_rw as _rw
-from .progress import atomic_add, atomic_load, atomic_store, wait_until
+from .progress import atomic_add, atomic_load, atomic_store, consume_token, wait_until
 from ._communication import rank, remote, world_size
 
 __all__ = (
@@ -11,6 +11,7 @@ __all__ = (
     "atomic_add",
     "atomic_store",
     "wait_until",
+    "consume_token",
     "drain",
     "rank",
     "world_size",

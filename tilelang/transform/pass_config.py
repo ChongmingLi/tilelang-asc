@@ -86,6 +86,18 @@ class PassConfigKey(str, Enum):
     TL_ENABLE_AUTO_SCHEDULE = "tl.enable_auto_schedule"
     """Enable Ascend auto scheduling. Default: True."""
 
+    TL_ASCEND_SYNC_MODE = "tl.ascend_sync_mode"
+    """Ascend synchronization mode: "auto" (default), "sync_only", or "manual".
+
+    - "auto": local kernels use full AutoSchedule; distributed kernels without
+      explicit manual sync flags or core-partition blocks use order-preserving
+      Sync-Only; distributed kernels with manual flags silently fall back to
+      manual mode.
+    - "sync_only": force order-preserving automatic synchronization (skips Z3
+      reordering while running InsertSync).
+    - "manual": disable automatic scheduling and synchronization.
+    """
+
     TL_ENABLE_AUTO_WARP_SPECIALIZATION = "tl.enable_auto_warp_specialization"
     """Name of the automatic warp-specialization scheduler to run (e.g.
     "role_based"). Default: unset (disabled)."""

@@ -24,13 +24,16 @@
 
 #include "./dependency_analysis.h"
 #include "./task_annotations.h"
+#include "ascend/op/builtin.h"
 #include "ascend/op/utils.h"
 
 #include <algorithm>
 #include <functional>
 #include <iterator>
+#include <optional>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -56,6 +59,50 @@ using namespace tirx;
 using CoveredDependencyMap =
     std::unordered_map<ffi::Optional<Var>, std::set<DependencyTaskPair>,
                        ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+
+struct TaskMemoryOrderInfo {
+  bool is_acquire{false};
+  bool is_release{false};
+  bool is_consume_token{false};
+  std::optional<int64_t> acquire_token_id;
+  std::vector<int64_t> consumed_token_ids;
+};
+
+static TaskMemoryOrderInfo InspectTaskMemoryOrder(const TaskNode *task) {
+  class Inspector : public StmtExprVisitor {
+  public:
+    TaskMemoryOrderInfo info;
+
+  private:
+    void VisitExpr_(const CallNode *op) final {
+      if (op->op.same_as(tl::ascend_consume_token())) {
+        info.is_consume_token = true;
+        if (!op->args.empty()) {
+          if (const auto *tok = op->args[0].as<IntImmNode>()) {
+            info.consumed_token_ids.push_back(tok->value);
+          }
+        }
+      }
+      if (auto mo = op->annotations.Get("tl.ascend.memory_order")) {
+        if (const auto *code = mo.value().as<IntImmNode>()) {
+          if (code->value == 1) {
+            info.is_acquire = true;
+            if (auto tok = op->annotations.Get("tl.ascend.sync_token_id")) {
+              if (const auto *tok_imm = tok.value().as<IntImmNode>()) {
+                info.acquire_token_id = tok_imm->value;
+              }
+            }
+          } else if (code->value == 2) {
+            info.is_release = true;
+          }
+        }
+      }
+      StmtExprVisitor::VisitExpr_(op);
+    }
+  } inspector;
+  inspector(task->stmt);
+  return inspector.info;
+}
 
 // A bare buffer hint matches every region using its storage. A region hint
 // matches only the same logical buffer and exact footprint.
@@ -116,6 +163,127 @@ std::vector<const ControlNode *> StorageIterationNest(ControlNode *loop,
   return {controls.begin() + first, controls.end()};
 }
 
+static bool TryComputeByteSpan(const BufferRegion &region,
+                               const Map<Var, PrimExpr> &sub,
+                               FreshenMutableReads &freshen,
+                               arith::Analyzer &ana, PrimExpr *byte_min,
+                               PrimExpr *byte_end, PrimExpr *is_empty) {
+  const Buffer &buffer = region->buffer;
+  // L0A/L0B/L0C fractal views depend on dynamic hardware pitches; keep them
+  // conservative across distinct Buffer objects.
+  if (IsL0ABuffer(buffer) || IsL0BBuffer(buffer) || IsL0CBuffer(buffer))
+    return false;
+  int total_bits = buffer->dtype.bits() * buffer->dtype.lanes();
+  if (total_bits <= 0 || total_bits % 8 != 0)
+    return false;
+  int64_t elem_bytes = total_bits / 8;
+
+  const Array<Range> &rng = region->region;
+  const size_t ndim = buffer->shape.size();
+  if (rng.size() != ndim)
+    return false;
+
+  Int64Promoter promoter;
+  auto widen = [&](const PrimExpr &expr) {
+    return cast(DataType::Int(64), promoter(expr));
+  };
+
+  std::vector<PrimExpr> strides(ndim);
+  if (buffer->strides.empty()) {
+    PrimExpr stride = IntImm(DataType::Int(64), 1);
+    for (size_t i = ndim; i-- > 0;) {
+      strides[i] = stride;
+      PrimExpr dim = widen(freshen(Substitute(buffer->shape[i], sub)));
+      if (!ana.CanProve(dim >= 0))
+        return false;
+      stride = stride * dim;
+    }
+  } else if (buffer->strides.size() == ndim) {
+    for (size_t i = 0; i < ndim; ++i) {
+      PrimExpr s = widen(freshen(Substitute(buffer->strides[i], sub)));
+      if (!ana.CanProve(s >= 0))
+        return false;
+      strides[i] = s;
+    }
+  } else {
+    return false;
+  }
+
+  PrimExpr base_offset =
+      buffer->elem_offset.defined()
+          ? widen(freshen(Substitute(buffer->elem_offset, sub)))
+          : IntImm(DataType::Int(64), 0);
+  PrimExpr lin_min = base_offset;
+  PrimExpr lin_max = base_offset;
+  PrimExpr empty = Bool(false);
+  for (size_t i = 0; i < ndim; ++i) {
+    PrimExpr r_min = widen(freshen(Substitute(rng[i]->min, sub)));
+    PrimExpr r_ext = widen(freshen(Substitute(rng[i]->extent, sub)));
+    empty = empty || (r_ext <= 0);
+    lin_min = lin_min + r_min * strides[i];
+    lin_max =
+        lin_max + (r_min + r_ext - IntImm(DataType::Int(64), 1)) * strides[i];
+  }
+  PrimExpr width = IntImm(DataType::Int(64), elem_bytes);
+  *byte_min = lin_min * width;
+  *byte_end = (lin_max + IntImm(DataType::Int(64), 1)) * width;
+  *is_empty = empty;
+  return true;
+}
+
+static bool BufferViewMatches(const Buffer &query, const Buffer &entry) {
+  if (query.same_as(entry))
+    return true;
+  if (!query->data.same_as(entry->data))
+    return false;
+  ffi::StructuralEqual eq;
+  if (query->dtype == entry->dtype &&
+      eq(query->elem_offset, entry->elem_offset) &&
+      eq(query->shape, entry->shape)) {
+    return true;
+  }
+  // Also match same-span byte reinterpret views (e.g., uint8 vs int8 on a 1D
+  // arena ring) without confusing distinct sub-buffers on the same storage.
+  if (query->dtype.bits() == entry->dtype.bits() &&
+      query->dtype.lanes() == entry->dtype.lanes() &&
+      eq(query->elem_offset, entry->elem_offset) &&
+      eq(query->shape, entry->shape)) {
+    return true;
+  }
+  return false;
+}
+
+int ResolveManualBufferVersions(
+    const ffi::Optional<Var> &storage, const Buffer &lhs_buffer,
+    const Buffer &rhs_buffer, const BufferVersionMap &manual_buffer_versions,
+    const BufferViewVersionMap &manual_buffer_view_versions) {
+  if (!storage.has_value())
+    return 0;
+  int storage_view_count = 0;
+  bool has_nonzero_offset_view = false;
+  int same_view_match = 0;
+  for (const auto &[view_buf, num_versions] : manual_buffer_view_versions) {
+    if (!view_buf->data.same_as(storage.value()))
+      continue;
+    ++storage_view_count;
+    if (view_buf->elem_offset.defined() && !is_zero(view_buf->elem_offset))
+      has_nonzero_offset_view = true;
+    if (BufferViewMatches(lhs_buffer, view_buf) &&
+        BufferViewMatches(rhs_buffer, view_buf)) {
+      same_view_match = std::max(same_view_match, num_versions);
+    }
+  }
+  if (same_view_match > 0)
+    return same_view_match;
+  // If this storage carries view-scoped manual ring annotations (nonzero offset
+  // or multiple views on a shared arena), leave cross-view or unrelated-view
+  // pairs unversioned (single-slot sync).
+  if (storage_view_count > 1 || has_nonzero_offset_view)
+    return 0;
+  auto it = manual_buffer_versions.find(storage.value());
+  return it == manual_buffer_versions.end() ? 0 : (*it).second;
+}
+
 bool RegionsMayConflict(const ConstrSet &a_ctx, const BufferRegion &a_region,
                         const ConstrSet &b_ctx, const BufferRegion &b_region,
                         ControlNode *loop, int offset,
@@ -151,16 +319,11 @@ bool RegionsMayConflict(const ConstrSet &a_ctx, const BufferRegion &a_region,
   if (!a_region->buffer->data.same_as(b_region->buffer->data))
     return false;
 
-  // Same storage but different logical buffer (T.view/T.reshape): regions may
-  // differ in rank/dtype/strides, so keep the dependency conservatively.
-  if (!a_region->buffer.same_as(b_region->buffer))
-    return true;
-
+  const bool same_buffer = a_region->buffer.same_as(b_region->buffer);
   const Array<Range> &a_rng = a_region->region;
   const Array<Range> &b_rng = b_region->region;
-  if (a_rng.size() != b_rng.size())
+  if (same_buffer && a_rng.size() != b_rng.size())
     return true; // shape mismatch — be safe
-  const size_t ndim = a_rng.size();
 
   arith::Analyzer ana;
   ana.z3_prover.SetRLimit(50000);
@@ -209,13 +372,37 @@ bool RegionsMayConflict(const ConstrSet &a_ctx, const BufferRegion &a_region,
       b_local_ctx = b_local_ctx.RenameFrom("_c", b_sub, iteration);
       PrimExpr p = Substitute(iteration, a_sub);
       PrimExpr c = Substitute(iteration, b_sub);
-      loop_ctx.AddConstr(c == p + IntImm(iteration.dtype(), offset));
+      PrimExpr step = loop->control->step.has_value()
+                          ? cast(iteration.dtype(), loop->control->step.value())
+                          : IntImm(iteration.dtype(), 1);
+      loop_ctx.AddConstr(c == p + IntImm(iteration.dtype(), offset) * step);
     }
   }
   loop_ctx.Merge(a_local_ctx).Merge(b_local_ctx).Populate(ana);
 
   FreshenMutableReads freshen_a(FreshenMutableReads::Mode::kSnapshot);
   FreshenMutableReads freshen_b(FreshenMutableReads::Mode::kSnapshot);
+
+  // Same underlying storage but distinct logical Buffer views (e.g. T.view or
+  // offset-sliced arena buffers): project both footprints to 1D half-open byte
+  // spans and prove disjointness via Analyzer + Z3. Fall back conservatively to
+  // conflict if either view cannot be safely bounded.
+  if (!same_buffer) {
+    PrimExpr a_min_b, a_end_b, a_empty;
+    PrimExpr b_min_b, b_end_b, b_empty;
+    if (!TryComputeByteSpan(a_region, a_sub, freshen_a, ana, &a_min_b, &a_end_b,
+                            &a_empty) ||
+        !TryComputeByteSpan(b_region, b_sub, freshen_b, ana, &b_min_b, &b_end_b,
+                            &b_empty)) {
+      return true;
+    }
+    PrimExpr bytes_disjoint = ana.Simplify(
+        a_empty || b_empty || (a_end_b <= b_min_b) || (b_end_b <= a_min_b));
+    return !(ana.CanProve(bytes_disjoint) ||
+             ana.z3_prover.CanProve(bytes_disjoint));
+  }
+
+  const size_t ndim = a_rng.size();
   size_t compared_dims = ndim;
   const Buffer &buffer = a_region->buffer;
   if (IsL0ABuffer(buffer) || IsL0BBuffer(buffer) || IsL0CBuffer(buffer)) {
@@ -262,7 +449,8 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
                     const BufferVersionMap &manual_buffer_versions,
                     const MultiBufferOwnerMap &multi_buffer_owners,
                     DependencyCache *dependency_cache,
-                    const ConflictHintList &root_conflicts) {
+                    const ConflictHintList &root_conflicts,
+                    const BufferViewVersionMap &manual_buffer_view_versions) {
   DependencyCache local_cache;
   DependencyCache &cache = dependency_cache ? *dependency_cache : local_cache;
   if (loop) {
@@ -285,12 +473,18 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
   struct NodeAccesses {
     std::vector<RegionAccess> reads;
     std::vector<RegionAccess> writes;
+    std::vector<TaskNode *> tasks;
   };
   std::vector<NodeAccesses> accesses(n);
+  std::unordered_map<const TaskNode *, TaskMemoryOrderInfo> order_info;
+  std::unordered_set<int64_t> consumed_tokens;
   for (size_t i = 0; i < n; ++i) {
-    std::vector<TaskNode *> tasks;
-    CollectAllTaskNodes(nodes[i], tasks);
-    for (TaskNode *task : tasks) {
+    CollectAllTaskNodes(nodes[i], accesses[i].tasks);
+    for (TaskNode *task : accesses[i].tasks) {
+      TaskMemoryOrderInfo info = InspectTaskMemoryOrder(task);
+      for (int64_t tok : info.consumed_token_ids)
+        consumed_tokens.insert(tok);
+      order_info.emplace(task, std::move(info));
       for (const BufferRegion &region : task->GetReadRegions())
         accesses[i].reads.push_back({task, region});
       for (const BufferRegion &region : task->GetWriteRegions())
@@ -306,9 +500,9 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
         std::vector<IRStructure *> children;
         for (const auto &child : ctrl->children)
           children.push_back(child.get());
-        auto child_deps =
-            AnalyzeDependencies(children, ctrl, manual_buffer_versions,
-                                multi_buffer_owners, &cache, root_conflicts);
+        auto child_deps = AnalyzeDependencies(
+            children, ctrl, manual_buffer_versions, multi_buffer_owners, &cache,
+            root_conflicts, manual_buffer_view_versions);
         for (const auto &cdep : child_deps) {
           auto &covered_pairs = out[cdep.storage];
           covered_pairs.insert(cdep.task_pairs.begin(), cdep.task_pairs.end());
@@ -322,11 +516,11 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
     return covered;
   };
 
-  auto get_manual_versions = [&](const ffi::Optional<Var> &storage) {
-    if (!storage.has_value())
-      return 0;
-    auto it = manual_buffer_versions.find(storage.value());
-    return it == manual_buffer_versions.end() ? 0 : (*it).second;
+  auto get_manual_versions = [&](const ffi::Optional<Var> &storage,
+                                 const Buffer &lhs_buf, const Buffer &rhs_buf) {
+    return ResolveManualBufferVersions(storage, lhs_buf, rhs_buf,
+                                       manual_buffer_versions,
+                                       manual_buffer_view_versions);
   };
   auto get_num_storage_owners =
       [&](const ffi::Optional<Var> &storage) -> size_t {
@@ -395,9 +589,14 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
       };
 
       auto consider = [&](const std::vector<RegionAccess> &lhs_accesses,
-                          const std::vector<RegionAccess> &rhs_accesses) {
+                          const std::vector<RegionAccess> &rhs_accesses,
+                          bool skip_consume_token_target) {
         for (const RegionAccess &lhs : lhs_accesses) {
           for (const RegionAccess &rhs : rhs_accesses) {
+            if (skip_consume_token_target &&
+                order_info[rhs.task].is_consume_token) {
+              continue;
+            }
             if (IsSharedBuffer(lhs.region->buffer) &&
                 IsSharedBuffer(rhs.region->buffer)) {
               // A common UB offset (e.g. a hardware dual-copy destination)
@@ -423,8 +622,10 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
             // the scheduler chooses one physical owner order.
             if (owner_exclusion && i >= j)
               continue;
-            int manual_versions = get_manual_versions(storage);
+            int manual_versions = get_manual_versions(
+                storage, lhs.region->buffer, rhs.region->buffer);
             if (manual_versions && !owner_exclusion) {
+              bool found = false;
               for (int d = (i < j ? 0 : 1); d <= manual_versions; ++d) {
                 if (RegionsMayConflict(lhs.task->outer_ctx, lhs.region,
                                        rhs.task->outer_ctx, rhs.region, loop, d,
@@ -432,8 +633,24 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
                                        lhs.task->GetL0Pitch(lhs_storage),
                                        rhs.task->GetL0Pitch(rhs_storage))) {
                   add_pair(storage, d, lhs.task, rhs.task);
+                  found = true;
                   break;
                 }
+              }
+              // A sub-sampled manual ring (e.g., scale_page = (k // 8) % 2)
+              // can reuse a slot at distance > manual_versions. Fall back to a
+              // general cross-iteration check so that WAR/RAW hazards beyond
+              // manual_versions are never silently dropped; clamping distance
+              // to manual_versions preserves N-deep pipelining while remaining
+              // strictly stronger than the true conflict distance.
+              if (!found && loop != nullptr &&
+                  RegionsMayConflict(lhs.task->outer_ctx, lhs.region,
+                                     rhs.task->outer_ctx, rhs.region, loop,
+                                     /*offset=*/-1, /*num_storage_owners=*/0,
+                                     root_conflicts,
+                                     lhs.task->GetL0Pitch(lhs_storage),
+                                     rhs.task->GetL0Pitch(rhs_storage))) {
+                add_pair(storage, manual_versions, lhs.task, rhs.task);
               }
               continue;
             }
@@ -458,9 +675,46 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
           }
         }
       };
-      consider(accesses[i].writes, accesses[j].reads);
-      consider(accesses[i].writes, accesses[j].writes);
-      consider(accesses[i].reads, accesses[j].writes);
+      consider(accesses[i].writes, accesses[j].reads, false);
+      consider(accesses[i].writes, accesses[j].writes, true);
+      consider(accesses[i].reads, accesses[j].writes, true);
+
+      // One-way Acquire / Release boundaries (same-iteration program order i <
+      // j).
+      if (i < j) {
+        // Default Acquire: wait_until whose token is NOT consumed via
+        // T.consume_token orders subsequent GM reads without blocking earlier
+        // prefetches.
+        for (TaskNode *lhs_task : accesses[i].tasks) {
+          const TaskMemoryOrderInfo &lhs_info = order_info[lhs_task];
+          if (!lhs_info.is_acquire)
+            continue;
+          if (lhs_info.acquire_token_id.has_value() &&
+              consumed_tokens.count(lhs_info.acquire_token_id.value())) {
+            continue;
+          }
+          for (const RegionAccess &rhs : accesses[j].reads) {
+            if (!IsGlobalBuffer(rhs.region->buffer))
+              continue;
+            if (order_info[rhs.task].is_acquire)
+              continue;
+            add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs_task, rhs.task);
+          }
+        }
+        // Release: atomic_store/atomic_add(release) waits for earlier GM writes
+        // without blocking subsequent unrelated work.
+        for (TaskNode *rhs_task : accesses[j].tasks) {
+          if (!order_info[rhs_task].is_release)
+            continue;
+          for (const RegionAccess &lhs : accesses[i].writes) {
+            if (!IsGlobalBuffer(lhs.region->buffer))
+              continue;
+            if (order_info[lhs.task].is_consume_token)
+              continue;
+            add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs.task, rhs_task);
+          }
+        }
+      }
 
       if (i == j && nodes[i]->IsControl()) {
         CoveredDependencyMap covered = subtree_covered(nodes[i]);

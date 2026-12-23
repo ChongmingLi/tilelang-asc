@@ -100,13 +100,22 @@ using ConflictHintList = ffi::Array<ffi::Any>;
 // is keyed by `loop`. An `i == j` control-node self-dependency whose
 // producer→consumer pairs are already established anywhere inside that node's
 // own subtree is dropped.
-std::vector<DepInfo>
-AnalyzeDependencies(std::vector<IRStructure *> nodes,
-                    ControlNode *loop = nullptr,
-                    const BufferVersionMap &manual_buffer_versions = {},
-                    const MultiBufferOwnerMap &multi_buffer_owners = {},
-                    DependencyCache *dependency_cache = nullptr,
-                    const ConflictHintList &root_conflicts = {});
+std::vector<DepInfo> AnalyzeDependencies(
+    std::vector<IRStructure *> nodes, ControlNode *loop = nullptr,
+    const BufferVersionMap &manual_buffer_versions = {},
+    const MultiBufferOwnerMap &multi_buffer_owners = {},
+    DependencyCache *dependency_cache = nullptr,
+    const ConflictHintList &root_conflicts = {},
+    const BufferViewVersionMap &manual_buffer_view_versions = {});
+
+// Resolve the manual version count for a pair of logical buffers sharing one
+// underlying storage Var. View-specific entries (from shared-arena views with
+// nonzero elem_offset or multiple views on one storage) take precedence over
+// storage-wide entries so non-ring views on the same arena remain unversioned.
+int ResolveManualBufferVersions(
+    const ffi::Optional<Var> &storage, const Buffer &lhs_buffer,
+    const Buffer &rhs_buffer, const BufferVersionMap &manual_buffer_versions,
+    const BufferViewVersionMap &manual_buffer_view_versions);
 
 // Check whether two task regions may overlap under their respective symbolic
 // contexts. Only a proof of disjointness removes a conflict.

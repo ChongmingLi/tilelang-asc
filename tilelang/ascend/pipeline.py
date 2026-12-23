@@ -16,7 +16,18 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
 
 from . import transform as ascend_transform
 from .target import target_is_pto
-from .transform.distributed import has_distributed_calls, prepare_distributed, preserves_order
+from .transform.cross_core_ring import has_cross_core_rings, lower_cross_core_rings
+from .transform.distributed import (
+    AUTO_SYNC,
+    has_buffer_alias_map,
+    has_manual_sync_ops,
+    has_manual_sync_or_core_blocks,
+    lower_distributed_regions,
+    mark_distributed,
+    preserves_order,
+    strip_progress_handoffs,
+)
+from .transform.explicit_core_sync import restore_explicit_core_roots, split_explicit_core_roots
 
 _MERGE_UB_ALIGNMENT = 32
 
@@ -33,6 +44,19 @@ def allow_autoschedule(pass_ctx=None) -> bool:
     if pass_ctx is None:
         pass_ctx = tilelang.transform.get_pass_context()
     return pass_ctx.config.get(tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE, True)
+
+
+def get_ascend_sync_mode(pass_ctx=None) -> str:
+    """Resolve effective Ascend sync mode: 'auto', 'sync_only', or 'manual'."""
+    if pass_ctx is None:
+        pass_ctx = tilelang.transform.get_pass_context()
+    explicit_mode = pass_ctx.config.get(tilelang.PassConfigKey.TL_ASCEND_SYNC_MODE, None)
+    if explicit_mode is not None:
+        mode = str(explicit_mode)
+        if mode not in {"auto", "sync_only", "manual"}:
+            raise ValueError(f"Unsupported tl.ascend_sync_mode={mode!r}; expected 'auto', 'sync_only', or 'manual'")
+        return mode
+    return "auto" if allow_autoschedule(pass_ctx=pass_ctx) else "manual"
 
 
 def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
@@ -52,14 +76,14 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
         launch_dim_tags=["cthread"],
     )(mod)
     pass_ctx = tilelang.transform.get_pass_context()
-    auto_schedule_enabled = allow_autoschedule(pass_ctx=pass_ctx)
+    sync_mode = get_ascend_sync_mode(pass_ctx=pass_ctx)
     disable_reuse = should_disable_shared_memory_reuse(pass_ctx=pass_ctx)
 
     if should_force_let_inline(pass_ctx=pass_ctx):
         mod = tilelang.transform.LetInline()(mod)
     mod = tilelang.transform.AddWrapperForSingleBufStore()(mod)
     mod = tilelang.transform.LegalizeNegativeIndex()(mod)
-    mod = prepare_distributed(mod)
+    mod = mark_distributed(mod)
     # Preserve CommRW ordering and MC2 task dependencies. Unrelated local
     # PrimFuncs in the same module can still use automatic scheduling.
     has_ordered = any(preserves_order(func) for func in mod.functions.values() if isinstance(func, tirx.PrimFunc))
@@ -117,27 +141,81 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # asc_fill_l1. Must run before AutoSchedule.
     mod = ascend_transform.AscendInsertOOBPadding()(mod)
 
-    if auto_schedule_enabled:
-        sched = tirx.transform.Filter(lambda f: not preserves_order(f))(mod) if has_ordered else mod
-        sched = ascend_transform.NormalizeControlFlowForSchedule()(sched)
-        sched = ascend_transform.NormalizeConflictHints()(sched)
-        sched = ascend_transform.MaterializeScheduleUnits()(sched)
-        sched = ascend_transform.AssignCore()(sched)
-        sched = ascend_transform.AnnotateMultiBufferEligible()(sched)
-        sched = ascend_transform.EstimateLatency()(sched)
-        sched = ascend_transform.AutoSchedule()(sched)
-        sched = ascend_transform.PrepareMultiBuffer()(sched)
-        sched = ascend_transform.ResolveCore()(sched)
-        sched = ascend_transform.InsertSync()(sched)
-        sched = ascend_transform.MaterializeMultiBuffer()(sched)
-        sched = ascend_transform.LowerScheduledTIR()(sched)
-        sched = ascend_transform.RestoreWhileLoops()(sched)
+    # Lower declarative T.CrossCoreRing channels into balanced Mode-4 flags
+    # after layouts/unrolling/nd2nz are finalized and before Sync-Only.
+    ring_names = {
+        gvar.name_hint
+        for gvar, func in mod.functions.items()
+        if isinstance(func, tirx.PrimFunc) and has_cross_core_rings(func)
+    }
+    if ring_names:
+        mod = lower_cross_core_rings(mod)
 
-        if has_ordered:
-            mod.update(sched)
-        else:
-            mod = sched
+    auto_sync_names: set[str] = set()
+    if sync_mode != "manual":
+        full_names: set[str] = set()
+        for gvar, func in mod.functions.items():
+            if not isinstance(func, tirx.PrimFunc):
+                continue
+            if sync_mode == "sync_only":
+                if not has_manual_sync_ops(func):
+                    auto_sync_names.add(gvar.name_hint)
+            elif gvar.name_hint in ring_names:
+                if not has_manual_sync_ops(func):
+                    auto_sync_names.add(gvar.name_hint)
+            elif preserves_order(func):
+                # Default "auto" mode: distributed kernels without explicit
+                # manual sync flags or core-partition blocks use Sync-Only;
+                # kernels with manual flags silently fall back to manual mode.
+                if not has_manual_sync_or_core_blocks(func):
+                    auto_sync_names.add(gvar.name_hint)
+            else:
+                full_names.add(gvar.name_hint)
 
+        if full_names:
+            full_only = len(full_names) == len(mod.functions)
+            sched = mod if full_only else IRModule({gv: f for gv, f in mod.functions.items() if gv.name_hint in full_names})
+            sched = ascend_transform.NormalizeControlFlowForSchedule()(sched)
+            sched = ascend_transform.NormalizeConflictHints()(sched)
+            sched = ascend_transform.MaterializeScheduleUnits()(sched)
+            sched = ascend_transform.AssignCore()(sched)
+            sched = ascend_transform.AnnotateMultiBufferEligible()(sched)
+            sched = ascend_transform.EstimateLatency()(sched)
+            sched = ascend_transform.AutoSchedule()(sched)
+            sched = ascend_transform.PrepareMultiBuffer()(sched)
+            sched = ascend_transform.ResolveCore()(sched)
+            sched = ascend_transform.InsertSync()(sched)
+            sched = ascend_transform.MaterializeMultiBuffer()(sched)
+            sched = ascend_transform.LowerScheduledTIR()(sched)
+            sched = ascend_transform.RestoreWhileLoops()(sched)
+            if full_only:
+                mod = sched
+            else:
+                mod.update(sched)
+
+        if auto_sync_names:
+            sync_only_all = len(auto_sync_names) == len(mod.functions)
+            sync_mod = mod if sync_only_all else IRModule({gv: f for gv, f in mod.functions.items() if gv.name_hint in auto_sync_names})
+            sync_mod = strip_progress_handoffs(sync_mod)
+            sync_mod = split_explicit_core_roots(sync_mod)
+            sync_mod = ascend_transform.NormalizeControlFlowForSchedule()(sync_mod)
+            sync_mod = ascend_transform.NormalizeConflictHints()(sync_mod)
+            sync_mod = ascend_transform.MaterializeScheduleUnits()(sync_mod)
+            sync_mod = ascend_transform.AssignCore()(sync_mod)
+            sync_mod = ascend_transform.FreezeScheduleOrder()(sync_mod)
+            sync_mod = ascend_transform.PrepareMultiBuffer()(sync_mod)
+            sync_mod = ascend_transform.ResolveCore()(sync_mod)
+            sync_mod = ascend_transform.InsertSync()(sync_mod)
+            sync_mod = ascend_transform.MaterializeMultiBuffer()(sync_mod)
+            sync_mod = ascend_transform.LowerScheduledTIR()(sync_mod)
+            sync_mod = ascend_transform.RestoreWhileLoops()(sync_mod)
+            sync_mod = restore_explicit_core_roots(sync_mod)
+            if sync_only_all:
+                mod = sync_mod
+            else:
+                mod.update(sync_mod)
+
+    mod = lower_distributed_regions(mod)
     mod = tilelang.transform.Simplify()(mod)
 
     mod = ascend_transform.NormalizeBufferVersion()(mod)
@@ -203,11 +281,18 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.SplitHostDevice()(mod)
     mod = tilelang.transform.AnnotateReadOnlyParams()(mod)
 
-    if not auto_schedule_enabled:
-        mod = ascend_transform.InferBufferAliases()(mod)
-    elif has_ordered:
-        manual = tirx.transform.Filter(has_distributed_calls)(mod)
-        mod.update(ascend_transform.InferBufferAliases()(manual))
+    if auto_sync_names:
+        auto_sync_device_names = auto_sync_names | {f"{name}_kernel" for name in auto_sync_names}
+        updated = {}
+        for gv, func in mod.functions.items():
+            if isinstance(func, tirx.PrimFunc) and gv.name_hint in auto_sync_device_names:
+                updated[gv] = func.with_attr(AUTO_SYNC, 1)
+        if updated:
+            mod.update(IRModule(updated))
+
+    manual_funcs = IRModule({gv: f for gv, f in mod.functions.items() if isinstance(f, tirx.PrimFunc) and not has_buffer_alias_map(f)})
+    if len(manual_funcs.functions) > 0:
+        mod.update(ascend_transform.InferBufferAliases()(manual_funcs))
     mod = ascend_transform.MergeUBAllocations(
         align_bytes=_MERGE_UB_ALIGNMENT,
         disable_reuse=disable_reuse,

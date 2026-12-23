@@ -108,6 +108,20 @@ public:
           }
         }
         annotations.Set(key, mapped);
+      } else if (auto view_versions = value.try_cast<BufferViewVersionMap>()) {
+        BufferViewVersionMap mapped;
+        for (const auto &[buffer, versions_count] : view_versions.value()) {
+          if (projector.Varies(buffer)) {
+            for (int p = 0; p < projector.count_; ++p)
+              if (active(buffer->data, p) ||
+                  (!projector.varying_.count(buffer->data) &&
+                   projector.buffers_[p].count(buffer)))
+                mapped.Set(projector.BufferFor(buffer, p), versions_count);
+          } else {
+            mapped.Set(buffer, versions_count);
+          }
+        }
+        annotations.Set(key, mapped);
       } else if (auto modes = value.try_cast<BufferVersionModeMap>()) {
         BufferVersionModeMap mapped;
         for (const auto &[storage, mode] : modes.value()) {
