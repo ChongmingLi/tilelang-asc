@@ -130,6 +130,47 @@ def has_buffer_alias_map(func):
     return found
 
 
+def has_progress_handoff(func):
+    """Return True if func contains compiler-emitted progress handoff flags.
+
+    ``T.wait_until`` / ``T.atomic_store`` emit ``ascend_set_flag``/``wait_flag``
+    pairs tagged with ``tl.ascend.progress_handoff``.  Sync-Only strips them
+    (``strip_progress_handoffs``) and disables the device-template copy
+    (``TL_V3_SYNC_MANAGED``), expecting ``InsertSync`` to re-create the acquire
+    edge.
+    """
+    found = False
+
+    def visit(node):
+        nonlocal found
+        if isinstance(node, tirx.Call) and node.annotations and node.annotations.get("tl.ascend.progress_handoff"):
+            found = True
+            return False
+        return not found
+
+    tirx.stmt_functor.pre_order_visit(func.body, visit)
+    return found
+
+
+def has_any_sync_op(func):
+    """Return True if func still contains any Ascend synchronization intrinsic.
+
+    ``ascend_consume_token`` is deliberately excluded: it is a compile-time
+    dependency marker erased before codegen and orders no hardware pipe.
+    """
+    found = False
+
+    def visit(node):
+        nonlocal found
+        if isinstance(node, tirx.Call) and _op_name(node) in _MANUAL_SYNC_OPS:
+            found = True
+            return False
+        return not found
+
+    tirx.stmt_functor.pre_order_visit(func.body, visit)
+    return found
+
+
 def _lower_region(arg, *, remotely_mutable=False):
     """Turn an element region into an address descriptor, not a scalar load."""
     if _op_name(arg) != "tl.region":

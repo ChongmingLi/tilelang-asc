@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from tvm import IRModule, s_tir, tirx
 from tvm.target import Target
 
@@ -19,9 +21,11 @@ from .target import target_is_pto
 from .transform.cross_core_ring import has_cross_core_rings, lower_cross_core_rings
 from .transform.distributed import (
     AUTO_SYNC,
+    has_any_sync_op,
     has_buffer_alias_map,
     has_manual_sync_ops,
     has_manual_sync_or_core_blocks,
+    has_progress_handoff,
     lower_distributed_regions,
     mark_distributed,
     preserves_order,
@@ -196,6 +200,13 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
         if auto_sync_names:
             sync_only_all = len(auto_sync_names) == len(mod.functions)
             sync_mod = mod if sync_only_all else IRModule({gv: f for gv, f in mod.functions.items() if gv.name_hint in auto_sync_names})
+            # Snapshot the manual form so a kernel whose synchronization is
+            # entirely removed by Sync-Only can be restored below.
+            manual_snapshot = {
+                gv.name_hint: f
+                for gv, f in sync_mod.functions.items()
+                if isinstance(f, tirx.PrimFunc)
+            }
             sync_mod = strip_progress_handoffs(sync_mod)
             sync_mod = split_explicit_core_roots(sync_mod)
             sync_mod = ascend_transform.NormalizeControlFlowForSchedule()(sync_mod)
@@ -210,6 +221,33 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
             sync_mod = ascend_transform.LowerScheduledTIR()(sync_mod)
             sync_mod = ascend_transform.RestoreWhileLoops()(sync_mod)
             sync_mod = restore_explicit_core_roots(sync_mod)
+
+            # Safety net: Sync-Only strips the progress handoff and disables the
+            # device-template copy (TL_V3_SYNC_MANAGED) on the assumption that
+            # InsertSync re-creates an acquire edge.  A window-scope poll with no
+            # local consumer produces no dependency, so InsertSync inserts
+            # nothing and the kernel loses every synchronization instruction
+            # (observed with examples/ascend/distributed_v3/ub_ctp_lanes.py,
+            # which then hangs on hardware).  Restore the manual form instead of
+            # silently emitting an unsynchronized kernel.
+            reverted = set()
+            for gv, func in sync_mod.functions.items():
+                if not isinstance(func, tirx.PrimFunc):
+                    continue
+                original = manual_snapshot.get(gv.name_hint)
+                if original is None:
+                    continue
+                if has_progress_handoff(original) and not has_any_sync_op(func):
+                    reverted.add(gv.name_hint)
+            for name in sorted(reverted):
+                gvar = next(gv for gv in sync_mod.functions if gv.name_hint == name)
+                sync_mod.update({gvar: manual_snapshot[name]})
+                auto_sync_names.discard(name)
+                logging.getLogger(__name__).warning(
+                    "LocalPipeSync: kernel %s lost all synchronization under "
+                    "tl.ascend_sync_mode; falling back to its manual form", name
+                )
+
             if sync_only_all:
                 mod = sync_mod
             else:
