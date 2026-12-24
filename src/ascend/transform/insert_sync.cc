@@ -2834,6 +2834,7 @@ public:
       }
     }
 
+    next_intra_core_id_ = next_intra_core_id;
     for (const auto &[domain, total] : next_intra_core_id) {
       if (total <= kIntraCoreFlagLimit)
         continue;
@@ -2865,6 +2866,24 @@ public:
 
   const std::vector<FlagAllocation> &Allocations() const {
     return allocations_;
+  }
+
+  // Reserve `count` additional intra-core flag ids in `domain` after Plan().
+  // Used by terminal acquire fences, which no dependency edge covers.
+  int ReserveExtraIds(const std::string &domain, int count) {
+    int base = next_intra_core_id_[domain];
+    next_intra_core_id_[domain] += count;
+    if (next_intra_core_id_[domain] > kIntraCoreFlagLimit) {
+      LOG(WARNING) << "Ascend auto-schedule reached an intra-core flag-id "
+                      "high-water mark of "
+                   << next_intra_core_id_[domain] << " for " << domain
+                   << " after terminal acquire fences, exceeding the dav-3510 "
+                      "limit of "
+                   << kIntraCoreFlagLimit
+                   << "; the later RewriteFlagToBuf pass will compact or spill "
+                      "the excess.";
+    }
+    return base;
   }
 
 private:
@@ -2924,6 +2943,8 @@ private:
   const std::set<std::pair<size_t, size_t>> &reusable_pairs_;
   const CrossCoreFlagReservation &cross_core_flag_reservation_;
   std::vector<FlagAllocation> allocations_;
+  // Post-Plan() intra-core id high-water marks, extended by ReserveExtraIds().
+  std::map<std::string, int> next_intra_core_id_;
   std::vector<size_t> counter_channel_representative_;
   std::vector<size_t> counter_channel_size_;
 };
@@ -3377,6 +3398,27 @@ private:
   const SyncActionPlan &actions_;
 };
 
+// Acquire marker emitted by T.wait_until ("tl.ascend.memory_order" == 1).
+bool IsAcquireTask(const TaskNode *task) {
+  class Inspector : public StmtExprVisitor {
+  public:
+    bool is_acquire{false};
+
+  private:
+    void VisitExpr_(const CallNode *op) final {
+      if (auto mo = op->annotations.Get("tl.ascend.memory_order")) {
+        if (const auto *code = mo.value().as<IntImmNode>();
+            code != nullptr && code->value == 1) {
+          is_acquire = true;
+        }
+      }
+      StmtExprVisitor::VisitExpr_(op);
+    }
+  } inspector;
+  inspector(task->stmt);
+  return inspector.is_acquire;
+}
+
 // ============================================================================
 // Kernel-level validation and scheduled-TIR rewrite
 // ============================================================================
@@ -3427,6 +3469,36 @@ SBlock InsertKernelSync(const Stmt &kernel_body, ScheduledTIR scheduled_tir) {
                                analyzer.ReusablePairs(),
                                cross_core_flag_reservation);
   flag_allocator.Plan();
+
+  // Terminal acquire fences.  A window/device-scope poll with no later global
+  // read produces no dependency, so InsertSync would otherwise leave the kernel
+  // without the acquire ordering that strip_progress_handoffs /
+  // TL_V3_SYNC_MANAGED removed.  Emit an adjacent producer-pipe -> MTE2
+  // self-fence for every such task.
+  for (TaskNode *task : tasks) {
+    if (!IsAcquireTask(task))
+      continue;
+    bool covered = false;
+    for (const SyncPoint &point : analyzer.SyncPoints()) {
+      if (analyzer.SiteRegistry().Src(point).path_end == task) {
+        covered = true;
+        break;
+      }
+    }
+    if (covered)
+      continue;
+    const std::string producer_pipe = GetResourcePipeName(task->GetPipeMask());
+    const std::string hard_event = GetHardEvent(producer_pipe, "MTE2");
+    const std::string domain =
+        std::to_string(task->GetCoreMask()) + ":" + hard_event;
+    const int base_id = flag_allocator.ReserveExtraIds(domain, 1);
+    const PrimExpr event_id = IntImm(DataType::Int(32), base_id);
+    InsertStatement(task, MakeAscendSetFlag(hard_event, event_id),
+                    /*at_beginning=*/false, task->GetCoreMask());
+    InsertStatement(task, MakeAscendWaitFlag(hard_event, event_id),
+                    /*at_beginning=*/false, task->GetCoreMask());
+  }
+
   SyncMaterializer(analyzer.SiteRegistry(), analyzer.SyncPoints(),
                    flag_allocator.Allocations(), analyzer.Actions())
       .Run(&scheduled_tir);
