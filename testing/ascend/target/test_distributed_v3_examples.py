@@ -30,7 +30,7 @@ def test_sharded_linear():
     assert a.protocols == ("ub_mem", "ub_ctp")
     assert a.plan == ("pull", "write", "drain", "wait_until")
     assert a.source.count("GemmConservative<") == 2
-    assert a.source.index(".WriteNotify(") < a.source.index(".Drain(") < a.source.index(".Poll(")
+    assert a.source.index(".WriteNotify(") < a.source.index(".Drain(") < a.source.index("tl_commrw::wait_flag(")
     assert tuple(a.device_params[i] for i in a.signal_params) == ("Ready",)
     assert {a.device_params[i] for i in a.window_params} == {"X", "Send", "Y", "Ready"}
 

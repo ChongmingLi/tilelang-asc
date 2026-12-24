@@ -34,19 +34,15 @@ def channel(peer, workspace, lane):
     return _T.meta_var(Channel(impl._integer(peer, "int32", "peer", 0, 2**31 - 1), _workspace(workspace), lane))
 
 
-def emit(name, *args):
-    _T.evaluate(impl._call("v3_" + name, "void", *args))
+def emit_team(name, *args):
+    _T.evaluate(tirx.call_intrin("void", tirx.op.Op.get("tl.ascend_team_" + name), *args))
 
 
 def control(name, ch):
     ch = impl._unwrap(ch)
     if not isinstance(ch, Channel):
         raise TypeError("Commit and drain require a CommRW channel")
-    args = (access_ptr(ch.workspace, "rw"), ch.lane, ch.peer)
-    if name == "drain":
-        # Default to the conservative read handoff until prepare_aiv_comm proves a write-only prefix.
-        args += (tirx.const(1, "int32"),)
-    emit(name, *args)
+    emit_team(name, access_ptr(ch.workspace, "rw"), ch.lane, ch.peer)
 
 
 def _peer(ch, value, signal=False):
@@ -76,9 +72,9 @@ def transfer(op, ch, remote, local, commit, signal=None, epoch=None):
     )
     if op == "write_notify":
         flag = _peer(ch, signal, signal=True)
-        emit(op, *args, impl._operand(flag, "w"), impl._integer(epoch, "uint64", "epoch", 1, 2**64 - 1))
+        emit_team("put_with_notify", *args, impl._operand(flag, "w"), impl._integer(epoch, "uint64", "epoch", 1, 2**64 - 1))
     else:
-        emit(op, *args, tirx.const(int(commit is not False), "int32"))
+        emit_team("get" if reading else "put", *args, tirx.const(int(commit is not False), "int32"))
 
 
 def remote_copy(ref, dst):
@@ -106,7 +102,7 @@ def remote_copy(ref, dst):
         n = prod(b.extent for b in region.region)
         if analyzer.can_prove(n <= 0) or any(analyzer.can_prove((v * width) % 32 != 0) for v in (start, n)):
             raise ValueError("Remote T.copy offsets and size must be 32-byte aligned and nonempty")
-    emit("pull", impl._operand(ref, "r"), access_ptr(local, "w"))
+    _T.evaluate(impl._call("v3_pull", "void", impl._operand(ref, "r"), access_ptr(local, "w")))
 
 
 @dataclass(frozen=True)

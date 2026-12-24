@@ -40,8 +40,23 @@ def test_commrw():
     assert dist_source.plan == ("write", "write", "commit", "drain", "read", "drain")
     assert dist_source.protocols == ("ub_ctp",)
     assert dist_source.source.count(".Commit(") == 1
+    transfers = [line.strip() for line in dist_source.source.splitlines() if ".Write(" in line or ".Read(" in line]
+    assert [line.rsplit(", ", 1)[-1] for line in transfers] == ["0);", "2);", "1);"]
     drains = [line for line in dist_source.source.splitlines() if ".Drain(" in line]
     assert len(drains) == 2 and ", 0)" in drains[0] and ", 1)" in drains[1]
+
+
+def test_read_result_bypasses_scalar_dcache():
+    @T.prim_func
+    def consume(X: T.Tensor((64,), "int32"), Y: T.Tensor((64,), "int32"), Out: T.Tensor((1,), "int32")):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            ch = T.channel(1 - rank, protocol="ub_ctp")
+            T.read(ch, T.remote(X[:], peer=1 - rank), Y[:])
+            T.drain(ch)
+            Out[0] = Y[1]
+
+    src = export_source(consume).source
+    assert src.index(".Read(") < src.index(".Drain(") < src.index("tl::read_gm_bypass_dcache(((__gm__ int32_t*)Y + 1)")
 
 
 def test_reject_empty_commit():
@@ -77,7 +92,20 @@ def test_hybrid():
     dist_source = export_source(hybrid, backend="aiv_comm")
     assert dist_source.protocols == ("ub_mem", "ub_ctp")
     assert dist_source.signal_params == (dist_source.device_params.index("Flag"),)
-    assert ".WriteNotify(" in dist_source.source and ".Poll(" in dist_source.source
+    assert ".WriteNotify(" in dist_source.source and "tl_commrw::wait_flag(" in dist_source.source
+
+
+def test_window_wait_only():
+    @T.prim_func
+    def wait_only(Flag: T.Tensor((8,), "uint64")):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            T.wait_until(Flag[0], 1, cond="eq", scope="window")
+
+    a = export_source(wait_only)
+    assert a.plan == ("wait_until",)
+    assert a.protocols == ("ub_ctp",)
+    assert a.window_params == a.signal_params == (0,)
+    assert a.source.index("tl_commrw::wait_flag(") < a.source.index("asc_sync_data_barrier(DSB_DDR)") < a.source.index("PIPE_S, PIPE_MTE2")
 
 
 @T.prim_func
@@ -95,7 +123,40 @@ def batch(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: T.T
 def test_mixed_commit():
     a = export_source(batch, backend="aiv_comm")
     assert a.plan == ("write", "read", "commit", "drain")
+    assert next(line for line in a.source.splitlines() if ".Read(" in line).endswith(", 2);")
     assert ", 1)" in next(line for line in a.source.splitlines() if ".Drain(" in line)
+
+
+def test_drain_read_handoff_is_channel_local():
+    @T.prim_func
+    def kernel(x: T.Tensor((8,), "int32"), y: T.Tensor((8,), "int32"), z: T.Tensor((8,), "int32")):
+        with T.Kernel(1, mesh=(3,)) as (rank, bx):
+            p, q = (rank + 1) % 3, (rank + 2) % 3
+            reader = T.channel(p, protocol="ub_ctp")
+            writer = T.channel(q, protocol="ub_ctp")
+            T.read(reader, T.remote(x[:], peer=p), y[:], commit=False)
+            T.commit(reader)
+            T.write(writer, x[:], T.remote(z[:], peer=q), commit=False)
+            T.commit(writer)
+            T.drain(writer)
+            T.drain(reader)
+
+    a = export_source(kernel)
+    assert a.plan == ("read", "commit", "write", "commit", "drain", "drain")
+    drains = [line for line in a.source.splitlines() if ".Drain(" in line]
+    assert len(drains) == 2 and drains[0].endswith(", 0);") and drains[1].endswith(", 1);")
+
+
+def test_drain_does_not_commit_staged_transfers():
+    @T.prim_func
+    def bad(x: T.Tensor((8,), "int32"), y: T.Tensor((8,), "int32")):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            ch = T.channel(1 - rank, protocol="ub_ctp")
+            T.write(ch, x[:], T.remote(y[:], peer=1 - rank), commit=False)
+            T.drain(ch)
+
+    with pytest.raises(ValueError, match="must be followed by commit"):
+        export_source(bad)
 
 
 def test_independent_work_after_commit():

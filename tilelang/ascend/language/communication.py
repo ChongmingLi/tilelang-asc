@@ -37,7 +37,7 @@ def channel(peer, *, protocol, workspace=None, owner=None, lane=0):
 
 def commit(ch):
     """Submit the contiguous group of staged reads and writes on this channel."""
-    _rw.control("commit", ch)
+    _rw.control("flush", ch)
 
 
 def read(ch, remote_src, dst, *, commit=None):
@@ -55,8 +55,8 @@ def write(ch, src, remote_dst, *, commit=None, notify=None):
         if notify is not None or (commit is not None and commit is not True):
             raise ValueError("Scalar writes require immediate submission without notify")
         dest = _rw._peer(handle, remote_dst, signal=True)
-        return _rw.emit(
-            "write_value",
+        return _rw.emit_team(
+            "put_value",
             _rw.access_ptr(handle.workspace, "rw"),
             handle.lane,
             _impl._operand(dest, "w"),

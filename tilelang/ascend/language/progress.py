@@ -67,10 +67,8 @@ def wait_until(src, target, cond="ge", *, scope="device"):
     if cond != ("eq" if exact else "ge"):
         raise ValueError("uint64 epochs require eq and uint32 counters require ge")
     target = impl._integer(target, "uint64", "target", int(exact), 2 ** (64 if exact else 32) - 1)
-    if scope == "window":
-        _T.evaluate(impl._call("v3_poll", "void", ptr, target))
-    else:
-        _T.evaluate(_op("wait_control", "void", int(not exact), target, ptr))
+    name = "team_wait" if scope == "window" else "ubmem_wait_until_local"
+    _T.evaluate(_op(name, "void", ptr, target))
     _dsb()
     _handoff("S_MTE2")
 

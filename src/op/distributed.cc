@@ -25,6 +25,8 @@ TL_DIST_OP("world_size", 0, kPure);
 TL_DIST_OP("remote", 2, kPure);
 // Post-frontend descriptor: (GM base pointer, element offset, count, mask).
 TL_DIST_OP("region", 4, kPure);
+// Implicit launch context for lowered device helpers, never a kernel parameter.
+TL_DIST_OP("context", 0, kPure);
 
 // Fixed-count collectives end in ranks, count, stride, repeat, commit.
 // AllReduce and ReduceScatter also carry the reduction op after src and dst.
@@ -38,15 +40,7 @@ TL_DIST_OP("mc2_commit", 1, kOpaque);
 TL_DIST_OP("mc2_wait", 1, kOpaque);
 
 TL_DIST_OP("v3_pull", 2, kOpaque);
-// Every CommRW submission and completion carries (workspace, lane, ...).
-TL_DIST_OP("v3_read", 5, kOpaque);
-TL_DIST_OP("v3_write", 5, kOpaque);
-TL_DIST_OP("v3_commit", 3, kOpaque);
-TL_DIST_OP("v3_drain", 4, kOpaque);
-TL_DIST_OP("v3_write_notify", 6, kOpaque);
-TL_DIST_OP("v3_write_value", 4, kOpaque);
 TL_DIST_OP("v3_read_signal", 1, kOpaque);
-TL_DIST_OP("v3_poll", 2, kOpaque);
 
 #undef TL_DIST_OP
 } // namespace tl

@@ -3,6 +3,7 @@
 import pytest
 
 import tilelang.ascend.language as T
+import tilelang.testing
 from tilelang import tvm
 
 ir, tirx = tvm.ir, tvm.tirx
@@ -12,26 +13,28 @@ def calls(func):
     result = []
 
     def visit(node):
-        if isinstance(node, tirx.Call) and isinstance(node.op, ir.Op) and node.op.name.startswith("tl.distributed."):
+        if isinstance(node, tirx.Call) and isinstance(node.op, ir.Op) and node.op.name.startswith(("tl.distributed.", "tl.ascend_team_")):
             result.append(node)
 
     tirx.stmt_functor.post_order_visit(func.body, visit)
     return result
 
 
+@tilelang.testing.requires_ascend(support_required="compile-only")
 def test_channel_ir_round_trip():
     @T.prim_func
     def transfer(X: T.Tensor((64,), "int32"), Y: T.Tensor((64,), "int32")):
         with T.Kernel(1, mesh=(2,)) as (rank, bx):
             peer = (T.rank() + 1) % T.world_size()
             ch = T.channel(peer, protocol="ub_ctp")
-            T.write(ch, X[8:16], T.remote(Y[16:24], peer=peer))
+            T.write(ch, X[8:16], T.remote(Y[16:24], peer=peer), commit=False)
+            T.commit(ch)
             T.drain(ch)
 
     names = [op.op.name for op in calls(transfer)]
     assert "tl.distributed.world_size" in names
     assert "tl.distributed.rank" in names
-    assert names.index("tl.distributed.v3_write") < names.index("tl.distributed.v3_drain")
+    assert names.index("tl.ascend_team_put") < names.index("tl.ascend_team_flush") < names.index("tl.ascend_team_drain")
     restored = ir.load_json(ir.save_json(transfer))
     assert [op.op.name for op in calls(restored)] == names
 

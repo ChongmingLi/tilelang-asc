@@ -6,6 +6,17 @@ from tvm import ir, tirx
 
 PRESERVE_ORDER = "tl.distributed.preserve_order"
 _PREFIX = "tl.distributed."
+_TEAM_PREFIX = "tl.ascend_team_"
+# The device export and protocol verifier share the V3 operation vocabulary.
+_COMM_OPS = {
+    "tl.ascend_comm_read_impl": "v3_read",
+    "tl.ascend_comm_write_impl": "v3_write",
+    "tl.ascend_comm_write_value_impl": "v3_write_value",
+    "tl.ascend_comm_write_with_notify_impl": "v3_write_notify",
+    "tl.ascend_comm_commit_impl": "v3_commit",
+    "tl.ascend_comm_drain_impl": "v3_drain",
+    "tl.ascend_comm_wait_flag_impl": "v3_wait",
+}
 
 
 def preserves_order(func):
@@ -17,7 +28,8 @@ def _op_name(node):
 
 
 def _name(node):
-    return _op_name(node).removeprefix(_PREFIX)
+    name = _op_name(node)
+    return _COMM_OPS.get(name, name.removeprefix(_PREFIX))
 
 
 def _mc2_world_arg(name):
@@ -62,12 +74,12 @@ def prepare_distributed(func, _mod, _ctx):
         name = _op_name(node)
         if name == "tl.tileop.ascend_copy" and "dual_dst_ctl" in node.annotations:
             dual_copy = True
-        if not name.startswith(_PREFIX):
+        if not name.startswith((_PREFIX, _TEAM_PREFIX)):
             return None
         if not mesh:
             raise ValueError("Distributed operations require explicit mesh= on T.Kernel or T.MixedKernel")
         detected = True
-        mutates_remotely = name in {"tl.distributed.v3_poll", "tl.distributed.v3_read_signal"}
+        mutates_remotely = name in {"tl.ascend_team_wait", "tl.distributed.v3_read_signal"}
         args = [_lower_region(arg, remotely_mutable=mutates_remotely) for arg in node.args]
         if name.startswith("tl.distributed.mc2_") and name not in {"tl.distributed.mc2_commit", "tl.distributed.mc2_wait"}:
             index = _mc2_world_arg(name.removeprefix(_PREFIX))
@@ -92,7 +104,8 @@ def has_distributed_calls(func):
 
     def visit(node):
         nonlocal found
-        found |= _op_name(node).startswith(_PREFIX)
+        name = _op_name(node)
+        found |= name.startswith((_PREFIX, _TEAM_PREFIX)) or name in _COMM_OPS
         return not found
 
     tirx.stmt_functor.pre_order_visit(func.body, visit)

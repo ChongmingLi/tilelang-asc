@@ -256,6 +256,21 @@ def AscendLayoutInference():
     return _ffi_api.AscendLayoutInference()  # type: ignore
 
 
+def AscendExpandTeamOps():
+    """Expand team transfers, channel controls and waits before scheduling."""
+    return _ffi_api.AscendExpandTeamOps()
+
+
+def AscendLowerComm():
+    """Lower CommRW primitives to device intrinsics before the device split."""
+    return _ffi_api.AscendLowerComm()
+
+
+def AscendLowerUBMem():
+    """Lower local control-word waits to UB_MEM device intrinsics."""
+    return _ffi_api.AscendLowerUBMem()
+
+
 def AscendLowerTileOp():
     """Ascend fork of LowerTileOp: VF region scopes, buffer-version key remap,
     and no CUDA async-copy post-processing."""

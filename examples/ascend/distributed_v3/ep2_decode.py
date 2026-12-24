@@ -814,7 +814,7 @@ def fp8_fp4_mega_moe(
 if __name__ == "__main__":
     for tokens in (16, 33, 64):
         text = _kernels(tokens).get_kernel_source()
-        for op in ("asc_mmad_mx", "asc_copy_ub2l1", "asc_copy_l0c2ub", "tl_wait_start"):
+        for op in ("asc_mmad_mx", "asc_copy_ub2l1", "asc_copy_l0c2ub", "tl_ubmem::wait_until_local"):
             if op not in text:
                 raise RuntimeError(f"Expected {op} in generated kernel")
         print(f"Compiled EP2 decode for {tokens} tokens ({len(text)} characters)")

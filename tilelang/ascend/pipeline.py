@@ -65,6 +65,8 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     has_ordered = any(preserves_order(func) for func in mod.functions.values() if isinstance(func, tirx.PrimFunc))
     if has_ordered and target_is_pto(target):
         raise ValueError("Ascend distributed kernels only support the AscendC pass pipeline")
+    if has_ordered:
+        mod = ascend_transform.AscendExpandTeamOps()(mod)
     if should_enable_race_check(pass_ctx=pass_ctx):
         mod = tilelang.transform.VerifyParallelLoop()(mod)
     mod = tilelang.transform.InjectAssumes()(mod)
@@ -152,6 +154,9 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     else:
         mod = ascend_transform.AscendSimdVFLowerParallel()(mod)
     mod = ascend_transform.AscendLowerTileOp()(mod)
+    if has_ordered:
+        mod = ascend_transform.AscendLowerComm()(mod)
+    mod = ascend_transform.AscendLowerUBMem()(mod)
     mod = tilelang.transform.VerifyReducerConsumed()(mod)
 
     mod = tilelang.transform.DecoupleTypeCast()(mod)

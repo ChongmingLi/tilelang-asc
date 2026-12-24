@@ -56,10 +56,11 @@ CollectGlobalWriteBufferVars(const PrimFunc &f) {
       // A waiter need not name the payload. An external writer can change
       // even a read-only parameter, including views of the same allocation.
       if (const auto *op = call->op.as<OpNode>()) {
-        external_writes |= call->op.same_as(ascend_wait_control()) ||
-                           op->name == "tl.distributed.v3_poll" ||
-                           op->name == "tl.distributed.v3_read" ||
-                           op->name == "tl.distributed.mc2_wait";
+        external_writes |=
+            call->op.same_as(ascend_comm_wait_flag_impl()) ||
+            call->op.same_as(ascend_ubmem_wait_until_local_impl()) ||
+            call->op.same_as(ascend_comm_read_impl()) ||
+            op->name == "tl.distributed.mc2_wait";
       }
       if (!call->op.same_as(ascend_copy_ubuf_to_gm()) &&
           !call->op.same_as(ascend_copy_matrix_cc_to_gm())) {

@@ -22,8 +22,8 @@ def test_local_read_only_control():
             y[1] = T.uint64(T.atomic_load(c[0], memory_order="relaxed"))
 
     s = lower(kernel)
-    assert s.count("while (") == 3
-    assert s.count("tl::read_gm_bypass_dcache(") == 5
+    assert s.count("tl_ubmem::wait_until_local(") == 3
+    assert s.count("tl::read_gm_bypass_dcache(") == 2
     assert "asc_sync_data_barrier(DSB_DDR)" in s and "PIPE_S, PIPE_MTE2" in s
 
 
@@ -143,4 +143,4 @@ def test_local_publication():
             T.atomic_store(flags[0], 1, memory_order="release")
 
     src = lower(kernel)
-    assert src.index("while (") < src.index("asc_sync_data_barrier(DSB_DDR)") < src.index("asc_atomic_exch(")
+    assert src.index("tl_ubmem::wait_until_local(") < src.index("asc_sync_data_barrier(DSB_DDR)") < src.index("asc_atomic_exch(")

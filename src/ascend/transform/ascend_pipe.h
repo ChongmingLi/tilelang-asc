@@ -281,8 +281,22 @@ inline uint16_t GetAscendCallPipeMask(const Call &call) {
       op.same_as(ascend_threadfence()) || op.same_as(ascend_set_hf32_mode()) ||
       op.same_as(ascend_set_mmad_direction()) ||
       op.same_as(ascend_set_atomic()) || op.same_as(ascend_set_atomic_none()) ||
-      op.same_as(ascend_checked_uint64()) || op.same_as(ascend_control_store()) ||
-      op.same_as(ascend_control_load()) || op.same_as(ascend_wait_control()) ||
+      op.same_as(ascend_checked_uint64()) ||
+      op.same_as(ascend_control_store()) || op.same_as(ascend_control_load()) ||
+      op.same_as(ascend_comm_wait_flag()) || op.same_as(ascend_comm_read()) ||
+      op.same_as(ascend_comm_write()) ||
+      op.same_as(ascend_comm_write_value()) ||
+      op.same_as(ascend_comm_write_with_notify()) ||
+      op.same_as(ascend_comm_commit()) || op.same_as(ascend_comm_drain()) ||
+      op.same_as(ascend_comm_read_impl()) ||
+      op.same_as(ascend_comm_write_impl()) ||
+      op.same_as(ascend_comm_write_value_impl()) ||
+      op.same_as(ascend_comm_write_with_notify_impl()) ||
+      op.same_as(ascend_comm_commit_impl()) ||
+      op.same_as(ascend_comm_drain_impl()) ||
+      op.same_as(ascend_ubmem_wait_until_local()) ||
+      op.same_as(ascend_comm_wait_flag_impl()) ||
+      op.same_as(ascend_ubmem_wait_until_local_impl()) ||
       op.same_as(ascend_data_barrier()) ||
       op.same_as(ascend_read_gm_bypass_dcache()) ||
       op.same_as(ascend_write_gm_bypass_dcache()) || op.same_as(loop_break()) ||

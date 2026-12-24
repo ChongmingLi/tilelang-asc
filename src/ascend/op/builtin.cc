@@ -507,10 +507,39 @@ TIR_DEFINE_TL_BUILTIN(ascend_control_store)
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kOpaque));
 
-TIR_DEFINE_TL_BUILTIN(ascend_wait_control)
-    .set_num_inputs(3)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque));
+// Team ops carry the frontend operands. CommRW primitives and their device
+// intrinsics also take the implicit mesh context as the last argument.
+#define TL_REGISTER_COMM_OP(Name, Arity)                                       \
+  TIR_DEFINE_TL_BUILTIN(Name).set_num_inputs(Arity).set_attr<TCallEffectKind>( \
+      "TCallEffectKind", Integer(CallEffectKind::kOpaque))
+
+TL_REGISTER_COMM_OP(ascend_team_get, 5);
+TL_REGISTER_COMM_OP(ascend_team_put, 5);
+TL_REGISTER_COMM_OP(ascend_team_put_value, 4);
+TL_REGISTER_COMM_OP(ascend_team_put_with_notify, 6);
+TL_REGISTER_COMM_OP(ascend_team_flush, 3);
+TL_REGISTER_COMM_OP(ascend_team_drain, 3);
+TL_REGISTER_COMM_OP(ascend_team_wait, 2);
+
+TL_REGISTER_COMM_OP(ascend_comm_read, 6);
+TL_REGISTER_COMM_OP(ascend_comm_write, 6);
+TL_REGISTER_COMM_OP(ascend_comm_write_value, 5);
+TL_REGISTER_COMM_OP(ascend_comm_write_with_notify, 7);
+TL_REGISTER_COMM_OP(ascend_comm_commit, 4);
+TL_REGISTER_COMM_OP(ascend_comm_drain, 5);
+TL_REGISTER_COMM_OP(ascend_comm_wait_flag, 3);
+TL_REGISTER_COMM_OP(ascend_ubmem_wait_until_local, 2);
+
+TL_REGISTER_COMM_OP(ascend_comm_read_impl, 6);
+TL_REGISTER_COMM_OP(ascend_comm_write_impl, 6);
+TL_REGISTER_COMM_OP(ascend_comm_write_value_impl, 5);
+TL_REGISTER_COMM_OP(ascend_comm_write_with_notify_impl, 7);
+TL_REGISTER_COMM_OP(ascend_comm_commit_impl, 4);
+TL_REGISTER_COMM_OP(ascend_comm_drain_impl, 5);
+TL_REGISTER_COMM_OP(ascend_comm_wait_flag_impl, 3);
+TL_REGISTER_COMM_OP(ascend_ubmem_wait_until_local_impl, 2);
+
+#undef TL_REGISTER_COMM_OP
 
 TIR_DEFINE_TL_BUILTIN(ascend_data_barrier)
     .set_num_inputs(-1)

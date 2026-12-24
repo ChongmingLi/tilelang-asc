@@ -464,7 +464,36 @@ TVM_DLL const Op &ascend_read_gm_bypass_dcache();
 TVM_DLL const Op &ascend_control_load();
 TVM_DLL const Op &ascend_control_store();
 TVM_DLL const Op &ascend_checked_uint64();
-TVM_DLL const Op &ascend_wait_control();
+// Team transfers use (workspace, lane, remote, local, mode), with a
+// (flag, epoch) pair replacing mode for notify and a single value for scalars.
+TVM_DLL const Op &ascend_team_get();
+TVM_DLL const Op &ascend_team_put();
+TVM_DLL const Op &ascend_team_put_value();
+TVM_DLL const Op &ascend_team_put_with_notify();
+// Explicit submission and completion share (workspace, lane, peer).
+TVM_DLL const Op &ascend_team_flush();
+TVM_DLL const Op &ascend_team_drain();
+TVM_DLL const Op &ascend_team_wait();
+
+// CommRW primitives also carry the mesh context. Local waits use a GM pointer.
+TVM_DLL const Op &ascend_comm_read();
+TVM_DLL const Op &ascend_comm_write();
+TVM_DLL const Op &ascend_comm_write_value();
+TVM_DLL const Op &ascend_comm_write_with_notify();
+TVM_DLL const Op &ascend_comm_commit();
+TVM_DLL const Op &ascend_comm_drain();
+TVM_DLL const Op &ascend_comm_wait_flag();
+TVM_DLL const Op &ascend_ubmem_wait_until_local();
+
+// Device intrinsics retain the same operands across SplitHostDevice.
+TVM_DLL const Op &ascend_comm_read_impl();
+TVM_DLL const Op &ascend_comm_write_impl();
+TVM_DLL const Op &ascend_comm_write_value_impl();
+TVM_DLL const Op &ascend_comm_write_with_notify_impl();
+TVM_DLL const Op &ascend_comm_commit_impl();
+TVM_DLL const Op &ascend_comm_drain_impl();
+TVM_DLL const Op &ascend_comm_wait_flag_impl();
+TVM_DLL const Op &ascend_ubmem_wait_until_local_impl();
 TVM_DLL const Op &ascend_data_barrier();
 
 /*!

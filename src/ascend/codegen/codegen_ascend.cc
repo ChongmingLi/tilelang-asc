@@ -618,6 +618,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   bool has_cooperative_groups = false;
   int vector_count = 2;
   bool incompatible_distributed = false;
+  bool has_local_wait = false;
   const auto mc2 = f->GetAttr<ffi::String>("tl.distributed.mc2");
   bool reads_sid = false;
   bool needs_mixed_sync = false;
@@ -664,6 +665,8 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
       }
     }
     if (const auto *call = n.as<CallNode>()) {
+      has_local_wait |=
+          call->op.same_as(tl::ascend_ubmem_wait_until_local_impl());
       auto dist_op = DistributedOp(call);
       has_distributed_ |= !dist_op.empty();
       if (!dist_op.empty() && dist_op.substr(0, 4) != "mc2_" &&
@@ -703,7 +706,6 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
       }
       if (call->op.same_as(tl::ascend_checked_uint64()) ||
           call->op.same_as(tl::ascend_control_load()) ||
-          call->op.same_as(tl::ascend_wait_control()) ||
           call->op.same_as(tl::ascend_read_gm_bypass_dcache()) ||
           call->op.same_as(tl::ascend_write_gm_bypass_dcache())) {
         has_gm_bypass_dcache_ = true;
@@ -734,6 +736,10 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   if (has_gm_bypass_dcache_ && !has_gm_bypass_dcache_included_) {
     preamble_stream_ << "#include <tl_templates/ascend/dcache_bypass.h>\n";
     has_gm_bypass_dcache_included_ = true;
+  }
+
+  if (has_local_wait) {
+    preamble_stream_ << "#include <tl_templates/ascend/ubmem_direct.h>\n";
   }
 
   // Conditionally include philox_rng.h when tl.rng_init is used
@@ -2021,6 +2027,10 @@ bool CodeGenTileLangAscend::EmitDistributed_(const CallNode *op,
   }
   ICHECK(kernel_mode_ == AscendKernelMode::kVector || inside_distributed_vector_)
       << "Distributed mesh communication requires an AIV region";
+  if (name == "context") {
+    os << "tl_dist_context";
+    return true;
+  }
   auto element_type = [](const VarNode *base) {
     ICHECK(base);
     const auto *ptr = base->type_annotation.as<PointerTypeNode>();
@@ -2109,19 +2119,13 @@ bool CodeGenTileLangAscend::EmitDistributed_(const CallNode *op,
     os << ")";
     return true;
   }
-  const char *method = name == "v3_pull" ? "Pull"
-                       : name == "v3_read" ? "Read"
-                       : name == "v3_write" ? "Write"
-                       : name == "v3_commit" ? "Commit"
-                       : name == "v3_drain" ? "Drain"
-                       : name == "v3_write_notify" ? "WriteNotify"
-                       : name == "v3_write_value" ? "WriteValue"
+  const char *method = name == "v3_pull"          ? "Pull"
                        : name == "v3_read_signal" ? "ReadSignal"
-                       : name == "v3_poll" ? "Poll"
-                       : name == "mc2_commit" ? "Commit"
-                       : name == "mc2_wait" ? "Wait"
-                       : nullptr;
-  ICHECK(method) << "Unsupported Distributed mesh intrinsic " << std::string(name);
+                       : name == "mc2_commit"     ? "Commit"
+                       : name == "mc2_wait"       ? "Wait"
+                                                  : nullptr;
+  ICHECK(method) << "Unsupported Distributed mesh intrinsic "
+                 << std::string(name);
   os << "tl_dist_context." << method << "(";
   emit_args(0, op->args.size());
   os << ")";
@@ -2173,6 +2177,43 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(tl::ascend_set_flag()) ||
              op->op.same_as(tl::ascend_wait_flag())) {
     EmitHardEventSync_(op, op->op.same_as(tl::ascend_set_flag()));
+  } else if (op->op.same_as(tl::ascend_comm_read_impl()) ||
+             op->op.same_as(tl::ascend_comm_write_impl())) {
+    ICHECK_EQ(op->args.size(), 6U);
+    const bool read = op->op.same_as(tl::ascend_comm_read_impl());
+    EmitCApiCall_(PrintExpr(op->args[5]) + (read ? ".Read" : ".Write"),
+                  {{op->args[0]},
+                   {op->args[1]},
+                   {op->args[2]},
+                   {op->args[3]},
+                   {op->args[4]}});
+  } else if (op->op.same_as(tl::ascend_comm_write_value_impl())) {
+    ICHECK_EQ(op->args.size(), 5U);
+    EmitCApiCall_(PrintExpr(op->args[4]) + ".WriteValue",
+                  {{op->args[0]}, {op->args[1]}, {op->args[2]}, {op->args[3]}});
+  } else if (op->op.same_as(tl::ascend_comm_write_with_notify_impl())) {
+    ICHECK_EQ(op->args.size(), 7U);
+    EmitCApiCall_(PrintExpr(op->args[6]) + ".WriteNotify", {{op->args[0]},
+                                                            {op->args[1]},
+                                                            {op->args[2]},
+                                                            {op->args[3]},
+                                                            {op->args[4]},
+                                                            {op->args[5]}});
+  } else if (op->op.same_as(tl::ascend_comm_commit_impl())) {
+    ICHECK_EQ(op->args.size(), 4U);
+    EmitCApiCall_(PrintExpr(op->args[3]) + ".Commit",
+                  {{op->args[0]}, {op->args[1]}, {op->args[2]}});
+  } else if (op->op.same_as(tl::ascend_comm_drain_impl())) {
+    ICHECK_EQ(op->args.size(), 5U);
+    EmitCApiCall_(PrintExpr(op->args[4]) + ".Drain",
+                  {{op->args[0]}, {op->args[1]}, {op->args[2]}, {op->args[3]}});
+  } else if (op->op.same_as(tl::ascend_comm_wait_flag_impl())) {
+    ICHECK_EQ(op->args.size(), 3U);
+    EmitCApiCall_("tl_commrw::wait_flag",
+                  {{op->args[0]}, {op->args[1]}, {op->args[2]}});
+  } else if (op->op.same_as(tl::ascend_ubmem_wait_until_local_impl())) {
+    ICHECK_EQ(op->args.size(), 2U);
+    EmitCApiCall_("tl_ubmem::wait_until_local", {{op->args[0]}, {op->args[1]}});
   } else if (op->op.same_as(tl::ascend_threadfence())) {
     ICHECK_EQ(op->args.size(), 0)
         << "tl.ascend_threadfence expects 0 arguments";
@@ -2414,27 +2455,6 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
                  << (kind->value ? "DSB_UB" : "DSB_DDR") << ");\n";
   } else if (op->op.same_as(tl::ascend_checked_uint64())) {
     os << "tl::checked_control_value(" << PrintExpr(op->args[0]) << ")";
-  } else if (op->op.same_as(tl::ascend_wait_control())) {
-    // One exact uint64 epoch or a monotonic uint32 counter.
-    ICHECK_EQ(op->args.size(), 3U);
-    const auto *kind = op->args[0].as<IntImmNode>();
-    ICHECK(kind && (kind->value == 0 || kind->value == 1));
-    bool exact = kind->value == 0;
-    auto target = PrintExpr(op->args[1]);
-    const auto *addr = op->args[2].as<CallNode>();
-    ICHECK(addr && addr->op.same_as(tirx::builtin::address_of()));
-    const auto *load = addr->args[0].as<BufferLoadNode>();
-    ICHECK(load && load->indices.size() == 1);
-    ICHECK(load->dtype == DataType::UInt(exact ? 64 : 32));
-    auto ptr = GetGmBypassPtr(load->dtype, load->buffer.get(), load->indices[0]);
-    this->PrintIndent();
-    this->stream << "{ const uint64_t tl_target = " << target << "; "
-                 << (exact ? "if (!tl_target) trap(); " : "if (tl_target > UINT32_MAX) trap(); ")
-                 << "const uint64_t tl_wait_start = asc_get_system_cycle(); "
-                 << "while (tl::read_gm_bypass_dcache(" << ptr << ")"
-                 << (exact ? " != " : " < ") << "tl_target) { "
-                 << "if ((uint64_t)asc_get_system_cycle() - tl_wait_start "
-                    ">= 60000000000ULL) trap(); } }\n";
   } else if (op->op.same_as(tl::ascend_control_load()) ||
              op->op.same_as(tl::ascend_read_gm_bypass_dcache())) {
     // ascend_read_gm_bypass_dcache(address_of(BufferLoad))

@@ -151,7 +151,7 @@ def lower_distributed(
                 # MC2 arguments have their own GM table. Register only the
                 # windows used by AIV, even when an operand serves both.
                 window_params.update(param_index(arg) for arg in node.args if _name(arg) == "region")
-            if name in {"v3_poll", "v3_read_signal"}:
+            if name in {"v3_wait", "v3_read_signal"}:
                 signals.add(param_index(node.args[0]))
             elif name == "v3_write_notify":
                 signals.add(param_index(node.args[4].args[0]))

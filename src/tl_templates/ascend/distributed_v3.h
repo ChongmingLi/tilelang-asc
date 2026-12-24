@@ -1,5 +1,6 @@
 #pragma once
 
+#include "commrw.h"
 #include "dcache_bypass.h"
 #include "distributed_gemm.h"
 #include "distributed_mesh_record.h"
@@ -105,18 +106,13 @@ public:
                          static_cast<uint32_t>(bytes));
   }
 
-  __aicore__ uint64_t ReadSignal(Region slot) const {
+  __aicore__ __gm__ uint64_t *SignalPtr(Region slot) const {
     Require(IsSignal(slot) && slot.width == 8 && slot.count == 1);
-    return ::tl::read_gm_bypass_dcache(
-        reinterpret_cast<__gm__ uint64_t *>(Address(slot)));
+    return reinterpret_cast<__gm__ uint64_t *>(Address(slot));
   }
 
-  __aicore__ void Poll(Region slot, uint64_t epoch) const {
-    Require(IsSignal(slot) && slot.width == 8 && slot.count == 1 && epoch);
-    auto flag = reinterpret_cast<__gm__ uint64_t *>(Address(slot));
-    auto start = asc_get_system_cycle();
-    while (::tl::read_gm_bypass_dcache(flag) != epoch)
-      Require(asc_get_system_cycle() - start < 1000000000LL);
+  __aicore__ uint64_t ReadSignal(Region slot) const {
+    return ::tl::read_gm_bypass_dcache(SignalPtr(slot));
   }
 
 #ifdef TL_V3_COMM_RW
