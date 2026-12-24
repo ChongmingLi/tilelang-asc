@@ -80,8 +80,8 @@ def check(ctx, kernel):
     inputs = rng.standard_normal((2, M, K), dtype=np.float32)
     weights = rng.standard_normal((2, N, K), dtype=np.float32)
     x = dist.alloc_window((M, K), "float32", ctx=ctx)
-    w = dist.alloc_local((N, K), "float32", mesh=ctx)
-    peer_x = dist.alloc_local((M, K), "float32", mesh=ctx)
+    w = dist.alloc_local((N, K), "float32", ctx=ctx)
+    peer_x = dist.alloc_local((M, K), "float32", ctx=ctx)
     send = dist.alloc_window((M, N), "float32", ctx=ctx)
     y = dist.alloc_window((2 * M, N), "float32", ctx=ctx)
     ready = dist.alloc_window((1,), ctx=ctx, signal=True)  # A fresh, zeroed slot for this single launch.

@@ -5,7 +5,7 @@ import math
 
 import tilelang
 import tilelang.ascend.language as T
-from tilelang.ascend import distributed as mesh
+from tilelang.ascend import distributed as dist
 
 WORLD, LANES = 8, 32
 STRIPES = LANES // WORLD
@@ -77,8 +77,8 @@ class Transport:
         assert arena.data_ptr() == local
         rows = tuple(handles[i : i + WORLD] for i in range(0, len(handles), WORLD))
         bases = tuple(local if i == rank else p for i, p in enumerate(bases))
-        rw = mesh.CommRW(arena=arena, peer_ptrs=bases, handles=rows)
-        self.ctx = mesh.bind(group=group, mesh_shape=(WORLD,), commrw=rw)
+        rw = dist.CommRW(arena=arena, peer_ptrs=bases, handles=rows)
+        self.ctx = dist.bind(group=group, commrw=rw)
         self.offset = 0
 
         def alloc(shape, signal=False):
@@ -89,7 +89,7 @@ class Transport:
             view = arena[self.offset : self.offset + size].view(dtype).view(shape)
             self.offset += size
             view.view(torch.int32).zero_()
-            return view, mesh.bind_window(self.ctx, view, signal=signal)
+            return view, dist.bind_window(self.ctx, view, signal=signal)
 
         self.tx, self.steps, self.ops = [], [], []
         for kernel, words, peers in zip(kernels, (PACK, PARTIAL), (1, WORLD), strict=True):
@@ -117,7 +117,7 @@ class Transport:
         return rx
 
     def close(self):
-        mesh.finalize(ctx=self.ctx)
+        dist.finalize(ctx=self.ctx)
 
 
 if __name__ == "__main__":

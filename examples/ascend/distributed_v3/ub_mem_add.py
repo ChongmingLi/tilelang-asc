@@ -40,7 +40,7 @@ pull_add = ub_mem_add.get_tir()
 def check(ctx, kernel):
     inputs = np.random.default_rng(0).standard_normal((2, ROWS, WIDTH), dtype=np.float32)
     x = dist.alloc_window((ROWS, WIDTH), "float32", ctx=ctx)
-    y = dist.alloc_local((ROWS, WIDTH), "float32", mesh=ctx)
+    y = dist.alloc_local((ROWS, WIDTH), "float32", ctx=ctx)
     for rank in range(2):
         x.copy_from(rank, inputs[rank])
 

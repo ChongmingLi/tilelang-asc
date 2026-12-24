@@ -36,9 +36,9 @@ class AivCommKernel:
             return ctx.launch(self, args, stream)
         if isinstance(ctx, MeshContext):
             if stream is not None:
-                raise ValueError("The mesh backend uses owned streams")
+                raise ValueError("The standalone context owns its streams")
             return ctx._launch(self, args)
-        raise ValueError("Provide a bound rank or standalone mesh")
+        raise ValueError("Provide a context from dist.bind or dist.init")
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
@@ -56,16 +56,6 @@ class Mc2Kernel(AivCommKernel):
     @property
     def params(self):
         return self._parameters
-
-    def __call__(self, *args, ctx=None, stream=None):
-        from . import Mc2Context, _lock
-
-        if not isinstance(ctx, Mc2Context):
-            return super().__call__(*args, ctx=ctx, stream=stream)
-        if stream is not None:
-            raise ValueError("The framework MC2 session owns the stream")
-        with _lock:
-            return ctx.launch(self, args)
 
 
 def build_distributed_kernel(func, source, invoke=None):
@@ -89,7 +79,7 @@ def build_distributed_kernel(func, source, invoke=None):
         if offset or (strides and strides != tuple(prod(shape[i + 1 :]) for i in range(len(shape)))):
             raise ValueError("AIV communication kernels require zero-offset compact row-major buffers")
         if not shape or min(shape) < 1 or dtype not in _DTYPES:
-            raise ValueError("Expected a supported mesh dtype with positive static dimensions")
+            raise ValueError("Expected a supported buffer dtype with positive static dimensions")
         specs.append((name, shape, dtype))
     order = source.device_params
     if (

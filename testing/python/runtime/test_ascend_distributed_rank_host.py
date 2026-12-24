@@ -4,6 +4,7 @@ import sys
 import weakref
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -11,6 +12,7 @@ import tilelang
 from tilelang.ascend import distributed as dist
 from tilelang.ascend.distributed import _aiv_runtime as aiv_runtime
 from tilelang.ascend.distributed import _runtime as runtime
+from tilelang.testing import without_kernel_cache
 
 
 class Native:
@@ -121,7 +123,7 @@ def native(monkeypatch):
 
 
 def test_async_rank_reuses_mapping_and_borrows_current_stream(native):
-    ctx = dist.bind(group=group(), mesh_shape=(2,), current_stream=lambda: native.stream)
+    ctx = dist.bind(group=group(), current_stream=lambda: native.stream)
     owner = Tensor(2048)
     retained = weakref.ref(owner)
     x = dist.bind_window(ctx, Tensor(1024), peer_ptrs=(4096, 1024), owner=owner)
@@ -158,22 +160,26 @@ def test_large_group_tables(native):
     rows = tuple(tuple(0 if p == rank else 1 + lane * size + p for p in range(size)) for lane in range(2))
     arena = Tensor(bases[rank], "uint8", (1024,))
     comm = dist.CommRW(arena=arena, peer_ptrs=bases, handles=rows)
-    ctx = dist.bind(group=group, mesh_shape=(size,), commrw=comm)
+    ctx = dist.bind(group=group, commrw=comm)
     peers = tuple(base + 64 for base in bases)
     x = dist.bind_window(ctx, Tensor(peers[rank]), peer_ptrs=peers)
     k = replace(kernel(native), mesh_shape=(size,), protocols=("ub_mem", "ub_ctp"), lanes=2)
     dist.wait(k(x, Tensor(262144), ctx=ctx, stream=11))
-    (record,) = native.records
+    dist.wait(replace(k, mesh_shape=(4, 8))(x, Tensor(262144), ctx=ctx, stream=11))
+    with pytest.raises(ValueError, match="number of ranks"):
+        replace(k, mesh_shape=(4, 4))(x, Tensor(262144), ctx=ctx, stream=11)
+    record, second = native.records
+    assert record == second
     assert record[:2] == (rank, size)
     assert record[-1][size:] == peers[:rank] + (0,) + peers[rank + 1 :]
-    assert native.suffixes == [(bases[rank], *bases, *rows[0], *rows[1])]
+    assert native.suffixes == [(bases[rank], *bases, *rows[0], *rows[1])] * 2
 
 
 def test_context_and_address_validation(native):
-    ctx = dist.bind(group=group(), mesh_shape=(2,))
-    other = dist.bind(group=group(0), mesh_shape=(2,))
+    ctx = dist.bind(group=group())
+    other = dist.bind(group=group(0))
     with pytest.raises(RuntimeError, match="bound ranks"):
-        dist.init_mesh((0, 1), (2,))
+        dist.init(devices=(0, 1), config=dist.InitConfig(protocols=("ub_mem",)))
     with pytest.raises(ValueError, match="group rank"):
         dist.bind_window(ctx, Tensor(1024), peer_ptrs=(1024, 2048))
     with pytest.raises(ValueError, match="aligned"):
@@ -202,9 +208,9 @@ def test_context_and_address_validation(native):
 
 def test_hybrid_addresses_and_channel_ownership(native):
     commrw = dist.CommRW(arena=Tensor(1024, "uint8", (1024,)), peer_ptrs=(8192, 1024), handles=(44, 0))
-    ctx = dist.bind(group=group(), mesh_shape=(2,), commrw=commrw)
+    ctx = dist.bind(group=group(), commrw=commrw)
     with pytest.raises(ValueError, match="already bound"):
-        dist.bind(group=group(), mesh_shape=(2,), commrw=commrw)
+        dist.bind(group=group(), commrw=commrw)
     x = dist.bind_window(ctx, Tensor(1152), peer_ptrs=(4224, 1152))
     with pytest.raises(ValueError, match="uint64"):
         dist.bind_window(ctx, Tensor(1024), signal=True)
@@ -238,7 +244,7 @@ def test_hybrid_addresses_and_channel_ownership(native):
 
 
 def test_failure_keeps_buffers_until_drain(native):
-    ctx = dist.bind(group=group(), mesh_shape=(2,))
+    ctx = dist.bind(group=group())
     x = dist.bind_window(ctx, Tensor(1024), peer_ptrs=(4096, 1024))
     k = kernel(native)
     native.fail_record = True
@@ -276,7 +282,7 @@ def test_framework_example_compiles_for_rank(native, compiler):
     from examples.ascend.distributed_v3.framework_pull_add import pull_add
 
     k = tilelang.compile(pull_add, target="ascend", execution_backend="tvm_ffi")
-    ctx = dist.bind(group=group(0), mesh_shape=(2,))
+    ctx = dist.bind(group=group(0))
     dist_source = k.artifact.communication
     assert dist_source.protocols == ("ub_mem",) and dist_source.blocks == 4
     x = dist.bind_window(ctx, Tensor(4096, shape=(4, 64)), peer_ptrs=(4096, 8192))
@@ -293,7 +299,7 @@ def test_ctp_uses_registered_arena_and_current_torch_stream(native, compiler, mo
     stream = SimpleNamespace(device=SimpleNamespace(type="npu", index=5), npu_stream=31)
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(current_stream=lambda: stream)))
     comm = dist.CommRW(arena=Tensor(1024, "uint8", (2048,)), peer_ptrs=(8192, 1024), handles=(44, 0))
-    ctx = dist.bind(group=group(), mesh_shape=(2,), commrw=comm)
+    ctx = dist.bind(group=group(), commrw=comm)
     k = tilelang.compile(reduce_scatter, target="ascend", execution_backend="tvm_ffi")
     assert k.artifact.communication.protocols == ("ub_ctp",)
     x = dist.bind_window(ctx, Tensor(1088, shape=(4, 64)))
@@ -323,7 +329,7 @@ def test_jit_rebinds_commrw(native, compiler):
     assert kernel.get_kernel_source() == dist_source.source
     for base, handle in ((1024, 44), (4096, 55)):
         comm = dist.CommRW(arena=Tensor(base, "uint8", (2048,)), peer_ptrs=(8192, base), handles=(handle, 0))
-        ctx = dist.bind(group=group(), mesh_shape=dist_source.mesh_shape, commrw=comm)
+        ctx = dist.bind(group=group(), commrw=comm)
         x = dist.bind_window(ctx, Tensor(base + 64, shape=(4, 64)))
         inbox = dist.bind_window(ctx, Tensor(base + 1088, shape=(2, 64)))
         dist.wait(kernel(x, inbox, Tensor(16384, shape=(2, 64)), ctx=ctx, stream=11))
@@ -333,7 +339,7 @@ def test_jit_rebinds_commrw(native, compiler):
 
 
 def test_changed_mapping_is_not_reused_while_in_flight(native):
-    ctx = dist.bind(group=group(), mesh_shape=(2,))
+    ctx = dist.bind(group=group())
     k = kernel(native)
     for i in range(40):
         x = dist.bind_window(ctx, Tensor(1024 + 32 * i), peer_ptrs=(4096 + 32 * i, 1024 + 32 * i))
@@ -355,7 +361,7 @@ def test_rank_lane_table(native, compiler):
         comm = dist.CommRW(
             arena=Tensor(1024, "uint8", (65536,)), peer_ptrs=(81920, 1024), handles=tuple((100 + i, 0) for i in range(count))
         )
-        return dist.bind(group=group(), mesh_shape=(2,), commrw=comm)
+        return dist.bind(group=group(), commrw=comm)
 
     few = bind(8)
     with pytest.raises(ValueError, match="32 independent"):
@@ -384,5 +390,125 @@ def test_reject_shared_physical_resources(native, conflict):
         arena=Tensor(1024, "uint8", (2048,)), peer_ptrs=(8192, 1024), handles=((44, 0), (44 if conflict == "handle" else 45, 0))
     )
     with pytest.raises(ValueError, match=conflict):
-        dist.bind(group=group(), mesh_shape=(2,), commrw=comm)
+        dist.bind(group=group(), commrw=comm)
     assert not native.submits
+
+
+def mc2_group():
+    g = group()
+    g.bind_tilelang_mc2 = Mock()
+    session = g.bind_tilelang_mc2.return_value
+    session.device = 5
+    session.prepare.return_value = 111, 222
+    return g, session
+
+
+def test_mc2_binding_requires_independent_groups(native):
+    a = group()
+    b, _ = mc2_group()
+    config = dist.Mc2Config(group=b, engine="ccu")
+    with pytest.raises(ValueError, match="independent"):
+        dist.bind(group=b, mc2=config)
+    with pytest.raises(ValueError, match="rank"):
+        dist.bind(group=group(0), mc2=config)
+    with pytest.raises(ValueError, match="validate_aiv_group"):
+        dist.bind(group=a, mc2=config)
+    b.validate_aiv_group = Mock(return_value=False)
+    with pytest.raises(ValueError, match="rank order"):
+        dist.bind(group=a, mc2=config)
+    b.validate_aiv_group.assert_called_once_with(a, None)
+    b.bind_tilelang_mc2.assert_not_called()
+
+
+@pytest.mark.parametrize("window_first", [True, False])
+def test_group_roles_stay_separate_across_bindings(native, window_first):
+    g, session = mc2_group()
+    window = dict(group=g, mc2_window=True)
+    collective = dict(mc2=dist.Mc2Config(group=g, engine="ccu"))
+    first, second = (window, collective) if window_first else (collective, window)
+    ctx = dist.bind(**first)
+    with pytest.raises(ValueError, match="independent"):
+        dist.bind(**second)
+    g.bind_tilelang_mc2.assert_called_once_with(engine="ccu")
+    session.close.assert_not_called()
+    dist.finalize(ctx=ctx)
+    dist.finalize(ctx=dist.bind(**second))
+
+
+def test_mc2_bind_closes_partial_sessions(native):
+    a, window = mc2_group()
+    b, collective = mc2_group()
+    b.validate_aiv_group = Mock(return_value=True)
+    window.device = 4
+    with pytest.raises(ValueError, match="bound NPU"):
+        dist.bind(group=a, mc2=dist.Mc2Config(group=b, engine="ccu"), mc2_window=True)
+    collective.close.assert_called_once()
+    window.close.assert_called_once()
+    assert not dist._bindings
+
+
+def test_no_implicit_mc2_or_aiv_binding(native, monkeypatch):
+    from testing.python.runtime.test_ascend_distributed_mc2 import compile_gather
+    from tilelang.ascend.distributed import codegen
+
+    monkeypatch.setattr(codegen, "compile_device", lambda _: b"binary")
+    gather = compile_gather()
+    a, session = mc2_group()
+    ctx = dist.bind(group=a)
+    with pytest.raises(ValueError, match="explicit mc2"):
+        gather(Tensor(1024, shape=(4,)), Tensor(2048), ctx=ctx, stream=42)
+    a.bind_tilelang_mc2.assert_not_called()
+    dist.finalize(ctx=ctx)
+
+    ctx = dist.bind(mc2=dist.Mc2Config(group=a, engine="aicpu_ts"))
+    with pytest.raises(ValueError, match="AIV group"):
+        dist.bind_window(ctx, Tensor(1024), peer_ptrs=(2048, 1024))
+    with pytest.raises(ValueError, match="AIV group"):
+        kernel(native)(Tensor(1024), Tensor(2048), ctx=ctx, stream=42)
+    with pytest.raises(ValueError, match="same engine"):
+        gather(Tensor(1024, shape=(4,)), Tensor(2048), ctx=ctx, stream=42)
+    dist.finalize(ctx=ctx)
+    a.bind_tilelang_mc2.assert_called_once_with(engine="aicpu_ts")
+    session.close.assert_called_once()
+    assert not native.submits
+
+
+@without_kernel_cache()
+def test_mixed_rank_borrows_window_and_collective_groups(native, monkeypatch):
+    from examples.ascend.distributed_v3.mc2_mixed_all_reduce import SHAPE, mixed_all_reduce
+    from testing.python.runtime.test_ascend_distributed_mc2 import _mock_mc2_binary, write
+    from tilelang.ascend.distributed import codegen
+
+    _mock_mc2_binary(native)
+    native.write_record, native.copy = Mock(), Mock()
+    monkeypatch.setattr(codegen, "compile_device", lambda _: b"binary")
+    opts = {"tl.ascend.mc2_engine": "ccu"}
+    k = tilelang.compile(mixed_all_reduce.get_tir(), target="ascend", pass_configs=opts)
+    send = tilelang.compile(write, target="ascend", pass_configs=opts)
+    a, window = mc2_group()
+    b, collective = mc2_group()
+    b.validate_aiv_group = Mock(return_value=True)
+    comm = dist.CommRW(arena=Tensor(1024, "uint8", (2048,)), peer_ptrs=(8192, 1024), handles=((44, 0), (45, 0)))
+    ctx = dist.bind(group=a, commrw=comm, mc2=dist.Mc2Config(group=b, engine="ccu"), mc2_window=True)
+    b.validate_aiv_group.assert_called_once_with(a, comm)
+    a.bind_tilelang_mc2.assert_called_once_with(engine="ccu")
+    b.bind_tilelang_mc2.assert_called_once_with(engine="ccu")
+    x, inbox, y = Tensor(1024, shape=SHAPE), Tensor(2048, shape=SHAPE), Tensor(4096, shape=SHAPE)
+    xw = dist.bind_window(ctx, x, peer_ptrs=(8192, 1024))
+    iw = dist.bind_window(ctx, inbox)
+    source = k.artifact.communication
+    ordered = tuple({"x": x, "inbox": inbox, "y": y}[name] for name in source.device_params)
+    dist.wait(k(xw, iw, y, ctx=ctx, stream=42))
+    collective.prepare.assert_called_once_with(source, ordered, sequence=0, stream=42)
+    window.prepare.assert_not_called()
+    dist.wait(send(Tensor(6144, shape=(16,)), Tensor(6400, "uint64"), ctx=ctx, stream=42))
+    assert window.prepare.call_args.kwargs["sequence"] == 0
+    window.start.assert_called_once_with(111)
+    k(xw, iw, y, ctx=ctx, stream=42)
+    dist.finalize(ctx=ctx)
+    collective.prepare.assert_called_with(source, ordered, sequence=1, stream=42)
+    collective.validate.assert_called_once_with(source)
+    assert native.submit.call_count == 3 and native.waits == [42, 42, 42]
+    for g, session in ((a, window), (b, collective)):
+        g.bind_tilelang_mc2.assert_called_once()
+        session.close.assert_called_once()

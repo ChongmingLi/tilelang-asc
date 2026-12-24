@@ -18,7 +18,7 @@ def run(group, symm, kernel):
     offset = x.data_ptr() - symm.buffer.data_ptr()
     peers = tuple(int(base) + offset for base in symm.handle.buffer_ptrs)
     y = torch.empty_like(x)
-    ctx = dist.bind(group=group, mesh_shape=(2,))
+    ctx = dist.bind(group=group)
     try:
         window = dist.bind_window(ctx, x, peer_ptrs=peers, owner=symm)
         x.fill_(group.rank() + 1)

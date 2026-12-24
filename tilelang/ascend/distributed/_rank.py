@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes as C
+from contextlib import ExitStack
 from dataclasses import dataclass
 from math import prod
 from threading import RLock
@@ -12,8 +13,25 @@ from . import _mc2_runtime as mc2_runtime
 from . import _runtime as runtime
 from ._kernel import Mc2Kernel
 from ._mc2_agreement import check_rank_layout
+from ._mc2_service import ENGINES
 
 _WIDTH = {"float16": 2, "bfloat16": 2, "int32": 4, "float32": 4, "uint64": 8}
+
+
+@dataclass(frozen=True, kw_only=True)
+class Mc2Config:
+    """Borrow an existing framework group for ordinary MC2 collectives."""
+
+    engine: str
+    group: object
+
+    def __post_init__(self):
+        if self.engine not in ENGINES:
+            raise ValueError("MC2 engine must be ccu or aicpu_ts")
+        if self.group is None:
+            raise ValueError("MC2 requires a live framework HCCL group")
+        if not callable(getattr(self.group, "bind_tilelang_mc2", None)):
+            raise NotImplementedError("The HCCL group needs a bind_tilelang_mc2 adapter")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -65,7 +83,7 @@ def _view(tensor, device, *, arena=False):
     dtype = str(tensor.dtype).removeprefix("torch.")
     shape, ptr, width = tuple(tensor.shape), tensor.data_ptr(), tensor.element_size()
     if not shape or min(shape) <= 0 or width <= 0 or (not arena and _WIDTH.get(dtype) != width):
-        raise ValueError("Expected a non-empty tensor with a supported mesh dtype")
+        raise ValueError("Expected a non-empty tensor with a supported buffer dtype")
     nbytes = prod(shape) * width
     _address(ptr, nbytes)
     return shape, dtype, ptr, nbytes
@@ -83,12 +101,33 @@ def _mapping(ptrs, rank, size, local, nbytes):
 class RankContext:
     """Borrow one rank on the caller's current device, without initializing ACL or HCCL."""
 
-    def __init__(self, group, mesh_shape, current_stream, commrw, library):
+    def __init__(self, *, group, mc2, mc2_window, current_stream, commrw, library):
+        if mc2 is not None and not isinstance(mc2, Mc2Config):
+            raise TypeError("Expected dist.Mc2Config")
+        if type(mc2_window) is not bool:
+            raise TypeError("mc2_window must be a boolean")
+        if group is None and (commrw is not None or mc2_window):
+            raise ValueError("CommRW and MC2 window writes require an AIV group")
+        if group is None and mc2 is None:
+            raise ValueError("Provide an AIV group or an MC2 configuration")
+        if mc2_window and mc2 is not None and mc2.engine != "ccu":
+            raise ValueError("MC2 window writes require CCU")
         self.group = group
-        self.rank, self.size = group.rank(), group.size()
+        self._mc2 = mc2
+        members = group if group is not None else mc2.group
+        self.rank, self.size = members.rank(), members.size()
         if type(self.size) is not int or not 2 <= self.size < 2**31 or type(self.rank) is not int or not 0 <= self.rank < self.size:
             raise ValueError("Invalid group rank or size")
-        self.shape = runtime._mesh_shape(mesh_shape, self.size)
+        if group is not None and mc2 is not None:
+            if group is mc2.group:
+                raise ValueError("AIV and MC2 require independent communication groups")
+            if (mc2.group.rank(), mc2.group.size()) != (self.rank, self.size):
+                raise ValueError("AIV and MC2 group rank and size must match")
+            # Local rank and size cannot establish peer order or ownership of the
+            # underlying HCCL workspaces. Only the framework can attest to both.
+            validate = getattr(mc2.group, "validate_aiv_group", None)
+            if not callable(validate) or validate(group, commrw) is not True:
+                raise ValueError("MC2 validate_aiv_group must confirm matching rank order, local device and independent workspaces")
         if current_stream is not None and not callable(current_stream):
             raise TypeError("current_stream must be a callable")
         self._current_stream = current_stream
@@ -101,15 +140,13 @@ class RankContext:
         self._pending = {}  # stream handle -> ordered outstanding work
         self._ctp_pending = 0
         self._ctp_stream = None
-        self._mc2 = self._mc2_engine = None
-        self._mc2_sequence = 0
         self._n = runtime._Native(library)
         self.device = self._device()
         cube, vec = C.c_int64(), C.c_int64()
         self._n.capacity(self.device, runtime._CUBE_CORES, C.byref(cube))
         self._n.capacity(self.device, runtime._VECTOR_CORES, C.byref(vec))
         self._limits = ((cube.value, vec.value),)
-        self.protocols = ("ub_mem",)
+        self.protocols = ("ub_mem",) if group is not None else ()
         self._commrw = commrw
         self._channels = ()
         self._queues = set()
@@ -128,6 +165,30 @@ class RankContext:
             self._channels = tuple(h for row in rows for h in row)
             self._queues = aiv_runtime._validate_channels(self._n, self._channels, self.rank, self.size, self.lanes)
             self.protocols = ("ub_mem", "ub_ctp")
+
+        self._bind_sessions(mc2_window)
+
+    def _bind_sessions(self, mc2_window):
+        # Independent sessions and sequence numbers for writes and collectives.
+        window_config = Mc2Config(group=self.group, engine="ccu") if mc2_window else None
+        self._sessions = {}
+        self._mc2_sequence = {False: 0, True: 0}
+        with ExitStack() as opened:
+            for window, config in ((False, self._mc2), (True, window_config)):
+                if config is None:
+                    continue
+                session = config.group.bind_tilelang_mc2(engine=config.engine)
+                if not callable(getattr(session, "close", None)):
+                    raise TypeError("An MC2 session must provide close()")
+                if session is self._sessions.get(False):
+                    raise ValueError("MC2 window writes and ordinary collectives require independent sessions")
+                opened.callback(session.close)
+                if not all(callable(getattr(session, name, None)) for name in ("validate", "prepare", "start")):
+                    raise NotImplementedError("dist.bind requires an MC2 session with validate, prepare, start and close")
+                if getattr(session, "device", None) != self.device:
+                    raise ValueError("MC2 session must use the bound NPU")
+                self._sessions[window] = session
+            self._session_cleanup = opened.pop_all()
 
     def _device(self):
         device = runtime._I()
@@ -168,6 +229,8 @@ class RankContext:
     def _bind_window(self, tensor, peer_ptrs, owner, *, signal):
         with self._lock:
             self._require()
+            if self.group is None:
+                raise ValueError("Binding a window requires an AIV group")
             view = _view(tensor, self.device)
             _, dtype, ptr, nbytes = view
             if signal and (dtype != "uint64" or ptr % 64 or not self._in_arena(ptr, nbytes)):
@@ -183,8 +246,11 @@ class RankContext:
             return window
 
     def _arguments(self, kernel, args):
-        if not isinstance(kernel, aiv_runtime.AivCommKernel) or kernel.mesh_shape != self.shape:
-            raise ValueError("Expected a kernel matching the bound mesh")
+        if not isinstance(kernel, aiv_runtime.AivCommKernel):
+            raise TypeError("Expected an AIV or MC2 kernel")
+        runtime._mesh_shape(kernel.mesh_shape, self.size)
+        if self.group is None and kernel.protocols:
+            raise ValueError("AIV communication requires an AIV group")
         if not set(kernel.protocols).issubset(self.protocols):
             raise ValueError("Missing required CommRW binding")
         aiv_runtime._check_lanes(kernel, self)
@@ -237,24 +303,20 @@ class RankContext:
         return tuple(v[0] for v in bindings.values()), tuple(regions), ()
 
     def _mc2_session(self, kernel):
-        engine = kernel.source.backend.removeprefix("mc2_")
-        if self._mc2 is None:
-            bind = getattr(self.group, "bind_tilelang_mc2", None)
-            if not callable(bind):
-                raise NotImplementedError("The group needs a bind_tilelang_mc2 adapter")
-            session = bind(engine=engine)
-            if not all(callable(getattr(session, name, None)) for name in ("validate", "prepare", "start", "close")):
-                if callable(getattr(session, "close", None)):
-                    session.close()
-                raise NotImplementedError("dist.bind requires an MC2 session with validate, prepare, start and close")
-            self._mc2, self._mc2_engine = session, engine
-        if engine != self._mc2_engine:
+        window = bool(kernel.write_tasks)
+        if window and kernel.write_tasks != len(kernel.source.plan):
+            raise ValueError("Launch MC2 window writes separately from ordinary collectives")
+        session = self._sessions.get(window)
+        if session is None:
+            if window:
+                raise ValueError("MC2 window writes require mc2_window=True")
+            raise ValueError("Ordinary MC2 collectives require an explicit mc2 binding")
+        engine = "ccu" if window else self._mc2.engine
+        if kernel.source.backend != "mc2_" + engine:
             raise ValueError("MC2 kernel and group require the same engine")
-        if self._mc2.device != self.device:
-            raise ValueError("MC2 session must use the bound NPU")
         if kernel not in self._functions:
-            self._mc2.validate(kernel.source)
-        return self._mc2
+            session.validate(kernel.source)
+        return session
 
     def _prepare(self, kernel, regions, mc2):
         n = self._n
@@ -366,7 +428,8 @@ class RankContext:
                 self._ctp_pending += 1
             try:
                 if mc2:
-                    context, tiling = session.prepare(kernel.source, ordered, sequence=self._mc2_sequence, stream=handle)
+                    window = bool(kernel.write_tasks)
+                    context, tiling = session.prepare(kernel.source, ordered, sequence=self._mc2_sequence[window], stream=handle)
                     if any(type(p) is not int or not 0 < p < 2**64 for p in (context, tiling)):
                         raise ValueError("Expected valid MC2 context and tiling pointers")
                     mc2_runtime._write_mc2_record(self._n, record, record_bytes, kernel, pointers, context, tiling)
@@ -377,7 +440,7 @@ class RankContext:
                 self._n.record_event(work._event, handle)
                 work._recorded = True
                 if mc2:
-                    self._mc2_sequence += 1
+                    self._mc2_sequence[window] += 1
             except Exception:
                 self._failed = True
                 raise
@@ -409,9 +472,8 @@ class RankContext:
             self._failed = True
             for work in tuple(self._outstanding()):
                 self._complete(work)
-            if self._mc2 is not None:
-                self._mc2.close()
-                self._mc2 = None
+            self._session_cleanup.close()
+            self._sessions.clear()
             while self._records:
                 key = next(iter(self._records))
                 self._n.free(self._records[key])
@@ -421,5 +483,5 @@ class RankContext:
                 self._loaded.pop()
             self._functions.clear()
             self._windows.clear()
-            self.group = self._commrw = self._current_stream = None
+            self.group = self._mc2 = self._commrw = self._current_stream = None
             self._closed = True

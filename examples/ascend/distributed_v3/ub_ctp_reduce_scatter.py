@@ -57,7 +57,7 @@ def check(ctx, kernel):
     x = dist.alloc_window((4, WIDTH), "float32", ctx=ctx)
     # Both ends of a CommRW read must be registered, including the local destination.
     inbox = dist.alloc_window((2, WIDTH), "float32", ctx=ctx)
-    y = dist.alloc_local((2, WIDTH), "float32", mesh=ctx)
+    y = dist.alloc_local((2, WIDTH), "float32", ctx=ctx)
     for rank in range(2):
         x.copy_from(rank, inputs[rank])
 

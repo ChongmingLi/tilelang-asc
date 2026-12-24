@@ -119,15 +119,15 @@ def _mesh_shape(mesh_shape, size):
     return shape
 
 
-def _geometry(devices, mesh_shape):
+def _devices(devices):
     devices = tuple(devices)
     if not 2 <= len(devices) <= _MAX_LOCAL_DEVICES or any(type(d) is not int or not 0 <= d < 2**31 for d in devices):
         raise ValueError(f"Expected 2 to {_MAX_LOCAL_DEVICES} nonnegative device IDs")
     if len(set(devices)) != len(devices):
         raise ValueError("Duplicate device ID")
-    return devices, _mesh_shape(mesh_shape, len(devices))
+    return devices
 
 
 def _check_blocks(blocks, mixed, limits):
     if any(blocks > (min(cube, vec // 2) if mixed else vec) for cube, vec in limits):
-        raise ValueError("Compiled local block count exceeds mesh device capacity")
+        raise ValueError("Compiled local block count exceeds device capacity")

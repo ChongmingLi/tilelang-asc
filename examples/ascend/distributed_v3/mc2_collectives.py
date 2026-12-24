@@ -1,4 +1,4 @@
-"""Two-rank MC2 kernels. Compile offline or check and time both ranks on a local mesh."""
+"""Two-rank MC2 kernels. Compile offline or check and time both ranks on two local NPUs."""
 
 import argparse
 import os
@@ -120,7 +120,10 @@ _JIT_BY_ENGINE = {engine: _jit_for_engine(engine) for engine in ("ccu", "aicpu_t
 def run(group, name, *tensors, engine="ccu"):
     """Call on both ranks using the framework's MC2 adapter and local NPU tensors."""
     func = CASES[name]
-    ctx = dist.init(mc2=dist.Mc2Config(engine=engine, group=group))
+    if name == "all_to_all_v_write":
+        ctx = dist.bind(group=group, mc2_window=True)
+    else:
+        ctx = dist.bind(mc2=dist.Mc2Config(engine=engine, group=group))
     try:
         kernel = _JIT_BY_ENGINE[engine](func)
         request = kernel(*tensors, ctx=ctx)
@@ -159,9 +162,9 @@ def inputs_and_reference(name):
     raise ValueError(f"Unknown collective {name}")
 
 
-def check(mesh, name, kernel, *, warmup=0, iterations=0):
+def check(ctx, name, kernel, *, warmup=0, iterations=0):
     def upload(values):
-        buf = dist.alloc_local(values.shape[1:], values.dtype, mesh=mesh)
+        buf = dist.alloc_local(values.shape[1:], values.dtype, ctx=ctx)
         for rank in range(2):
             buf.copy_from(rank, values[rank])
         return buf
@@ -170,12 +173,12 @@ def check(mesh, name, kernel, *, warmup=0, iterations=0):
     window_write = name == "all_to_all_v_write"
     if window_write:
         # HCCL writes directly to the fixed byte offsets in the kernel.
-        output = dist.alloc_window(expected.shape[1:], expected.dtype, mesh=mesh)
+        output = dist.alloc_window(expected.shape[1:], expected.dtype, ctx=ctx)
         if output._offset != 0:
             dist.close(output)
-            raise ValueError("The AllToAllVWrite example requires a free mesh window at byte offset zero")
+            raise ValueError("The AllToAllVWrite example requires a free receive window at byte offset zero")
     else:
-        output = dist.alloc_local(expected.shape[1:], expected.dtype, mesh=mesh)
+        output = dist.alloc_local(expected.shape[1:], expected.dtype, ctx=ctx)
     args = [upload(x)]
     if not window_write:
         args.append(output)
@@ -184,7 +187,7 @@ def check(mesh, name, kernel, *, warmup=0, iterations=0):
     args.extend(upload(table) for table in tables)
 
     def launch():
-        dist.wait(kernel(*args, ctx=mesh))
+        dist.wait(kernel(*args, ctx=ctx))
 
     launch()
     for rank in range(2):
@@ -225,13 +228,19 @@ def main():
             print(f"Compiled {name} on {args.engine} ({len(kernel.adapter.kernel.binary)} bytes)", flush=True)
         return
 
-    config = dist.InitConfig(protocols=("ub_mem",), mc2_engine=args.engine)
-    mesh = dist.init_mesh(args.devices, (2,), config=config)
+    # A window write uses the window group. Ordinary collectives need their own scratch space.
+    window_write = "all_to_all_v_write" in kernels
+    config = dist.InitConfig(
+        protocols=("ub_mem",) if window_write else (),
+        mc2_window=window_write,
+        mc2_engine=None if args.case == "all_to_all_v_write" else args.engine,
+    )
+    ctx = dist.init(devices=args.devices, config=config)
     try:
         for name, kernel in kernels.items():
-            check(mesh, name, kernel, warmup=args.warmup, iterations=args.iterations)
+            check(ctx, name, kernel, warmup=args.warmup, iterations=args.iterations)
     finally:
-        dist.finalize(mesh=mesh)
+        dist.finalize(ctx=ctx)
 
 
 if __name__ == "__main__":

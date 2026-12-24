@@ -387,7 +387,7 @@ def _jit_mesh(func, devices):
     dist_source = kernel.artifact.communication
     print(dist_source.plan, flush=True)
     config = dist.InitConfig(protocols=dist_source.protocols, lanes=dist_source.lanes)
-    return kernel, dist.init_mesh(devices, dist_source.mesh_shape, config=config)
+    return kernel, dist.init(devices=devices, config=config)
 
 
 def _test_peers(devices):
