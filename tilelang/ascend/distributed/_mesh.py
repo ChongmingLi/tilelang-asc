@@ -11,10 +11,11 @@ from concurrent.futures import ThreadPoolExecutor, wait
 
 import numpy as np
 
-from ._aiv_runtime import _check_lanes, _ctp_bytes, _validate_channels, _write_ctp, _write_rank_record
+from ._aiv_runtime import _ctp_bytes, _validate_channels, _write_ctp, _write_rank_record
+from ._context import LocalRank
 from ._kernel import _DTYPES, AivCommKernel, Mc2Kernel
 from ._mc2_agreement import check_agreement
-from ._mc2_runtime import _MC2_PREFIX, _mc2_extra, _scalar, _submit_rank, _write_mc2_record
+from ._mc2_runtime import _MC2_PREFIX, _mc2_extra, _scalar, _write_mc2_record
 from ._mc2_service import ENGINES, Mc2Service
 from ._runtime import (
     _ALIGN,
@@ -27,9 +28,7 @@ from ._runtime import (
     _U,
     _VECTOR_CORES,
     _Native,
-    _check_blocks,
     _devices,
-    _mesh_shape,
 )
 
 
@@ -78,7 +77,7 @@ class InitConfig:
 class MeshBuffer:
     """Rank-ordered device allocations. No borrowed tensor outlives the context."""
 
-    _ctx: MeshContext
+    _ctx: _OwnedCommRuntime
     shape: tuple[int, ...]
     dtype: str
     _pointers: tuple[int, ...]
@@ -102,12 +101,12 @@ class MeshBuffer:
 
 @dataclass(eq=False)
 class MeshWork:
-    _ctx: MeshContext
+    _ctx: _OwnedCommRuntime
     _done: bool = False
     _error: Exception | None = None
 
 
-class MeshContext:
+class _OwnedCommRuntime:
     """One standalone ACL process, ordered devices and one private stream per rank."""
 
     def __init__(self, devices, config):
@@ -123,6 +122,7 @@ class MeshContext:
         self._arena_bytes = config.arena_bytes
         self._timeout_ms = config.timeout_ms
         self._n = _Native(config.library)
+        self.ranks = tuple(LocalRank(rank, dev, self._n) for rank, dev in enumerate(self.devices))
         self._lock = RLock()
         self._resources = set()
         self._arena = {}
@@ -375,11 +375,11 @@ class MeshContext:
         self._kernels[kernel] = tuple(handles)
         return self._kernels[kernel]
 
-    def _launch(self, kernel, args):
+    def launch(self, kernel: AivCommKernel, args, stream):
+        if stream is not None:
+            raise ValueError("The standalone context owns its streams")
         with self._lock:
             self._require(idle=True)
-            if not isinstance(kernel, AivCommKernel):
-                raise TypeError("Expected an AivCommKernel")
             mc2 = isinstance(kernel, Mc2Kernel)
             if mc2:
                 if kernel.write_tasks:
@@ -391,13 +391,6 @@ class MeshContext:
                     raise ValueError("Configure mc2_engine at initialization for ordinary MC2 collectives")
                 elif kernel.source.backend != "mc2_" + self.mc2_engine:
                     raise ValueError("MC2 kernel and context require the same engine")
-            if not set(kernel.protocols).issubset(self.protocols):
-                raise ValueError("Context missing required protocols")
-            _mesh_shape(kernel.mesh_shape, self.size)
-            _check_lanes(kernel, self)
-            _check_blocks(kernel.blocks, kernel._mixed, self._limits)
-            if len(args) != len(kernel._parameters):
-                raise ValueError("Wrong number of kernel arguments")
             bindings = {}
             for (name, shape, dtype), buf in zip(kernel._parameters, args):
                 if not shape:
@@ -452,9 +445,8 @@ class MeshContext:
                     if mc2:
                         service = self._services[rank, bool(kernel.write_tasks)]
                         self._workers[rank].submit(service.start, plans[rank][0]).result()
-                        _submit_rank(self._n, fns[rank], kernel.blocks, stream, *arguments[rank], kernel.scalar_types)
-                    else:
-                        kernel.invoke(dev, stream, *arguments[rank])
+                    pointers, record = arguments[rank]
+                    self.ranks[rank].submit(kernel, stream, pointers, record, fns[rank] if mc2 else None)
             except Exception as exc:
                 self._poisoned = True
                 work._error = exc

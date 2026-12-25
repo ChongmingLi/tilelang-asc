@@ -11,6 +11,7 @@ from threading import RLock
 from . import _aiv_runtime as aiv_runtime
 from . import _mc2_runtime as mc2_runtime
 from . import _runtime as runtime
+from ._context import LocalRank
 from ._kernel import Mc2Kernel
 from ._mc2_agreement import check_rank_layout
 from ._mc2_service import ENGINES
@@ -51,7 +52,7 @@ class CommRW:
 class BoundWindow:
     """A view of an existing allocation. Only its binding belongs to TileLang."""
 
-    _ctx: RankContext
+    _ctx: _BoundCommRuntime
     _view: tuple
     _peers: tuple
     _signal: bool
@@ -59,7 +60,7 @@ class BoundWindow:
 
 @dataclass(eq=False)
 class RankWork:
-    _ctx: RankContext
+    _ctx: _BoundCommRuntime
     _stream: int
     _event: int
     _record: int
@@ -98,7 +99,7 @@ def _mapping(ptrs, rank, size, local, nbytes):
     return ptrs
 
 
-class RankContext:
+class _BoundCommRuntime:
     """Borrow one rank on the caller's current device, without initializing ACL or HCCL."""
 
     def __init__(self, *, group, mc2, mc2_window, current_stream, commrw, library):
@@ -114,6 +115,7 @@ class RankContext:
             raise ValueError("MC2 window writes require CCU")
         self.group = group
         self._mc2 = mc2
+        self.mc2_engine = mc2.engine if mc2 is not None else None
         members = group if group is not None else mc2.group
         self.rank, self.size = members.rank(), members.size()
         if type(self.size) is not int or not 2 <= self.size < 2**31 or type(self.rank) is not int or not 0 <= self.rank < self.size:
@@ -142,6 +144,7 @@ class RankContext:
         self._ctp_stream = None
         self._n = runtime._Native(library)
         self.device = self._device()
+        self.ranks = (LocalRank(self.rank, self.device, self._n),)
         cube, vec = C.c_int64(), C.c_int64()
         self._n.capacity(self.device, runtime._CUBE_CORES, C.byref(cube))
         self._n.capacity(self.device, runtime._VECTOR_CORES, C.byref(vec))
@@ -246,17 +249,6 @@ class RankContext:
             return window
 
     def _arguments(self, kernel, args):
-        if not isinstance(kernel, aiv_runtime.AivCommKernel):
-            raise TypeError("Expected an AIV or MC2 kernel")
-        runtime._mesh_shape(kernel.mesh_shape, self.size)
-        if self.group is None and kernel.protocols:
-            raise ValueError("AIV communication requires an AIV group")
-        if not set(kernel.protocols).issubset(self.protocols):
-            raise ValueError("Missing required CommRW binding")
-        aiv_runtime._check_lanes(kernel, self)
-        runtime._check_blocks(kernel.blocks, kernel._mixed, self._limits)
-        if len(args) != len(kernel._parameters):
-            raise ValueError("Wrong kernel argument count")
         ctp = "ub_ctp" in kernel.protocols
         if ctp and _view(self._commrw.arena, self.device, arena=True) != self._arena:
             raise ValueError("CommRW arena changed after binding")
@@ -434,9 +426,7 @@ class RankContext:
                         raise ValueError("Expected valid MC2 context and tiling pointers")
                     mc2_runtime._write_mc2_record(self._n, record, record_bytes, kernel, pointers, context, tiling)
                     session.start(context)
-                    mc2_runtime._submit_rank(self._n, fn, kernel.blocks, handle, pointers, record, scalar_types=kernel.scalar_types)
-                else:
-                    kernel.invoke(self.device, handle, pointers, record)
+                self.ranks[0].submit(kernel, handle, pointers, record, fn)
                 self._n.record_event(work._event, handle)
                 work._recorded = True
                 if mc2:

@@ -177,6 +177,10 @@ def test_large_group_tables(native):
 
 def test_context_and_address_validation(native):
     ctx = dist.bind(group=group())
+    assert isinstance(ctx, dist.CommContext) and not ctx.owns_resources
+    assert ctx.size == 2 and ctx.local_ranks == (1,) and ctx.devices == (5,)
+    with pytest.raises(TypeError, match="dist.init"):
+        dist.alloc_window((8,), "float32", ctx=ctx)
     other = dist.bind(group=group(0))
     with pytest.raises(RuntimeError, match="bound ranks"):
         dist.init(devices=(0, 1), config=dist.InitConfig(protocols=("ub_mem",)))
@@ -348,7 +352,7 @@ def test_changed_mapping_is_not_reused_while_in_flight(native):
     assert all(args[-1] in native.live for _, args in native.submits)
     native.ready = True
     dist.close(x)
-    assert len(ctx._records) <= 32 and not native.events
+    assert len(ctx._runtime._records) <= 32 and not native.events
 
 
 def test_rank_lane_table(native, compiler):

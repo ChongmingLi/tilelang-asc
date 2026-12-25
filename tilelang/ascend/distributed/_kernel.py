@@ -6,6 +6,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import prod
 
+from ._context import CommContext
+from ._runtime import _check_blocks, _mesh_shape
+
 _MAX_PARAMS = 16
 _DTYPES = {"float32", "int32", "float16", "bfloat16", "uint64"}
 
@@ -29,16 +32,20 @@ class AivCommKernel:
     lanes: int = 1
 
     def __call__(self, *args, ctx=None, stream=None):
-        from ._mesh import MeshContext
-        from ._rank import RankContext
-
-        if isinstance(ctx, RankContext):
-            return ctx.launch(self, args, stream)
-        if isinstance(ctx, MeshContext):
-            if stream is not None:
-                raise ValueError("The standalone context owns its streams")
-            return ctx._launch(self, args)
-        raise ValueError("Provide a context from dist.bind or dist.init")
+        if not isinstance(ctx, CommContext):
+            raise ValueError("Provide a context from dist.bind or dist.init")
+        _mesh_shape(self.mesh_shape, ctx.size)
+        _check_blocks(self.blocks, self._mixed, ctx._limits)
+        for protocol in self.protocols:
+            if protocol not in ctx.protocols:
+                if not ctx.protocols:
+                    raise ValueError("AIV communication requires an AIV group")
+                raise ValueError(f"Context missing required protocol {protocol}")
+        if "ub_ctp" in self.protocols and self.lanes > ctx.lanes:
+            raise ValueError(f"Kernel needs {self.lanes} independent CommRW lanes per peer, context provides {ctx.lanes}")
+        if len(args) != len(self._parameters):
+            raise ValueError("Wrong number of kernel arguments")
+        return ctx._launch(self, args, stream)
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)

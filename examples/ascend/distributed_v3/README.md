@@ -2,6 +2,10 @@
 
 For inference integration, start with the two-worker example. Each process submits its own rank on the framework's current stream. The standalone examples manage both ranks from one process and check the results with NumPy.
 
+Both `dist.init` and `dist.bind` return a `CommContext`. `ctx.size` counts all ranks in the group.
+`ctx.local_ranks` and `ctx.devices` pair each rank managed by this process with its device.
+`dist.init` owns the resources for all listed devices. `dist.bind` borrows the framework's resources for one rank.
+
 | Example | Communication | Computation |
 | --- | --- | --- |
 | [Two-worker peer add](framework_pull_add.py) | Framework-owned group and UB_MEM window | Reuse the peer add kernel with Torch inputs and outputs |
@@ -113,11 +117,11 @@ ctx = dist.init(devices=(2, 3), config=dist.InitConfig(protocols=("ub_mem",)))
 try:
     x = dist.alloc_window((4, 64), "float32", ctx=ctx)
     y = dist.alloc_local((4, 64), "float32", ctx=ctx)
-    for rank in range(2):
+    for rank in ctx.local_ranks:
         x.copy_from(rank, np.full((4, 64), rank + 1, dtype=np.float32))
     kernel(x, y, ctx=ctx)
     dist.host.barrier(ctx=ctx)
-    for rank in range(2):
+    for rank in ctx.local_ranks:
         np.testing.assert_array_equal(y.numpy(rank), 3.0)
 finally:
     dist.finalize(ctx=ctx)

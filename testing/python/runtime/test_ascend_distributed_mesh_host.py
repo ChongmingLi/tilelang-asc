@@ -187,8 +187,8 @@ def test_standalone_domains(monkeypatch, protocols, engine, window, groups):
     try:
         # A owns the windows, B owns ordinary collectives, even on a CCU-enabled A.
         assert fake.groups == groups
-        a = [comm for _, comm in ctx._comms]
-        b = [comm for _, comm in ctx._mc2_comms]
+        a = [comm for _, comm in ctx._runtime._comms]
+        b = [comm for _, comm in ctx._runtime._mc2_comms]
         assert len(a) == (2 if protocols else 0)
         assert len(b) == (2 if engine else 0)
         assert set(a).isdisjoint(b)
@@ -243,7 +243,11 @@ def test_standalone_reuses_ordered_ranks_across_kernel_shapes(monkeypatch):
     monkeypatch.setattr(m, "_Native", lambda _: fake)
     ctx = dist.init(devices=devices, config=dist.InitConfig(protocols=("ub_mem",)))
     try:
-        assert ctx.size == 4
+        assert isinstance(ctx, dist.CommContext) and ctx.owns_resources
+        assert ctx.size == 4 and ctx.local_ranks == (0, 1, 2, 3)
+        assert ctx.devices == tuple(devices)
+        with pytest.raises(TypeError, match="dist.bind"):
+            dist.bind_window(ctx, None)
         x = dist.alloc_window((8,), "int32", ctx=ctx)
         y = dist.alloc_local((8,), "int32", ctx=ctx)
         with pytest.raises(ValueError, match="number of ranks"):

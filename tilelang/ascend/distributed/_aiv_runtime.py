@@ -44,11 +44,6 @@ def _write_ctp(native, ptr, handles, bases, local):
     native.copy(ptr + native.record_size(size), C.sizeof(table), table, C.sizeof(table), _HOST_TO_DEVICE)
 
 
-def _check_lanes(kernel, context):
-    if "ub_ctp" in kernel.protocols and kernel.lanes > context.lanes:
-        raise ValueError(f"Kernel needs {kernel.lanes} independent CommRW lanes per peer, context provides {context.lanes}")
-
-
 def _write_rank_record(native, ptr, kernel, rank, size, regions):
     """Pack regions by device ABI index. The self peer entry carries the V3 signal tag."""
     count = len(kernel.device_params)
