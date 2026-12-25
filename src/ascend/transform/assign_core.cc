@@ -329,9 +329,45 @@ private:
     return result == kCoreUnassigned ? kCoreVector : result;
   }
 
+  static CoreMask GetDistributedOrHintCoreMask(const TaskNode *task) {
+    class Collector : public StmtExprVisitor {
+    public:
+      CoreMask mask{kCoreUnassigned};
+
+    private:
+      void VisitExpr_(const CallNode *op) final {
+        if (const auto *op_node = op->op.as<OpNode>()) {
+          const std::string &name = op_node->name;
+          if ((name.rfind("tl.distributed.", 0) == 0 &&
+               name != "tl.distributed.rank" &&
+               name != "tl.distributed.world_size" &&
+               name != "tl.distributed.remote" &&
+               name != "tl.distributed.region" &&
+               name != "tl.distributed.context") ||
+              name.rfind("tl.ascend_team_", 0) == 0 ||
+              name.rfind("tl.ascend_comm_", 0) == 0) {
+            mask |= kCoreVector;
+          }
+        }
+        if (auto hint = op->annotations.Get("tl.ascend.core_hint")) {
+          if (const auto *code = hint.value().as<IntImmNode>()) {
+            if (code->value == 1) {
+              mask |= kCoreVector;
+            } else if (code->value == 2) {
+              mask |= kCoreCube;
+            }
+          }
+        }
+        StmtExprVisitor::VisitExpr_(op);
+      }
+    } collector;
+    collector(task->stmt);
+    return collector.mask;
+  }
+
   static CoreMask GetCandidateCoreMask(const TaskNode *task) {
     uint16_t pipe_mask = task->GetPipeMask();
-    CoreMask result = kCoreUnassigned;
+    CoreMask result = GetDistributedOrHintCoreMask(task);
     if (pipe_mask & static_cast<uint16_t>(ResourcePipe::kCube))
       result |= kCoreCube;
     if (pipe_mask & static_cast<uint16_t>(ResourcePipe::kVector))

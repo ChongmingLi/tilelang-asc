@@ -2259,6 +2259,9 @@ Stmt RunEstimateLatency(const Stmt &body, const ConstrSet &outer_ctx) {
 
 tvm::transform::Pass EstimateLatency() {
   auto pass_func = [](PrimFunc func, const IRModule &, const PassContext &) {
+    if (func->HasNonzeroAttr("tl.distributed.preserve_order")) {
+      return func;
+    }
     return RewriteTilelangKernels(
         std::move(func), "EstimateLatency",
         [](const TilelangKernelContext &context) {

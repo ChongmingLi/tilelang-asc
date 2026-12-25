@@ -168,8 +168,10 @@ public:
     if (!reads)
       return;
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+#ifndef TL_V3_SYNC_MANAGED
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(7);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(7);
+#endif
   }
   __aicore__ void WriteValue(__ubuf__ uint8_t *ws, int lane, Remote target,
                              uint64_t value) {

@@ -1705,14 +1705,44 @@ static void ScheduleSingleKernel(const Stmt &kernel_body, Target target,
   metadata.unlimit_memory_scopes = {};
   metadata.buffer_versions = unit_builder.GetSelectedBufferVersions();
 }
+
+void FreezeNodeStages(const std::vector<std::shared_ptr<IRStructure>> &nodes) {
+  for (const auto &node : nodes) {
+    if (node->GetStage() == kUnscheduledStage) {
+      node->SetStage(0);
+    }
+    if (node->IsControl()) {
+      auto *control = static_cast<ControlNode *>(node.get());
+      FreezeNodeStages(control->children);
+    }
+  }
+}
 } // namespace
 
 // Build and schedule each kernel, serializing the tree into ordinary TIR
-// markers for the downstream scheduled-TIR passes.
-tvm::transform::Pass AutoSchedule() {
+// markers for the downstream scheduled-TIR passes. When `preserve_order` is
+// true (or the function carries `tl.distributed.preserve_order`), skip Z3
+// scheduling and normalize unscheduled units to stage 0 so downstream
+// PrepareMultiBuffer, ResolveCore, InsertSync, and LowerScheduledTIR run
+// unchanged in program order.
+tvm::transform::Pass AutoSchedule(bool preserve_order = false) {
   using namespace tirx::transform;
-  auto pass_func = [](PrimFunc func, const IRModule &,
-                      const tvm::transform::PassContext &) -> PrimFunc {
+  auto pass_func =
+      [preserve_order](PrimFunc func, const IRModule &,
+                       const tvm::transform::PassContext &) -> PrimFunc {
+    if (preserve_order ||
+        func->HasNonzeroAttr("tl.distributed.preserve_order")) {
+      return RewriteTilelangKernels(
+          std::move(func), "AutoSchedule",
+          [](const TilelangKernelContext &context) {
+            ScheduledTIR scheduled_tir =
+                DecodeScheduledTIR(context.root, context.outer_ctx);
+            FreezeNodeStages(scheduled_tir.tree);
+            scheduled_tir.metadata.buffer_versions = {};
+            scheduled_tir.metadata.unlimit_memory_scopes = {};
+            return EncodeScheduledTIR(std::move(scheduled_tir));
+          });
+    }
     // Get target from PrimFunc attribute for GemmInst determination
     auto target_opt = func->GetAttr<Target>(tvm::attr::kTarget);
     Target target;

@@ -870,6 +870,9 @@ using namespace tirx::transform;
 
 tvm::transform::Pass AnnotateMultiBufferEligible() {
   auto pass_func = [=](PrimFunc f, const IRModule &, const PassContext &) {
+    if (f->HasNonzeroAttr("tl.distributed.preserve_order")) {
+      return f;
+    }
     return RewriteTilelangKernels(
         std::move(f), "AnnotateMultiBufferEligible",
         [](const TilelangKernelContext &context) {

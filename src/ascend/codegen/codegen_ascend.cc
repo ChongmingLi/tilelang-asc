@@ -817,6 +817,9 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
       preamble_stream_ << "#define TL_V3_COMM_RW 1\n#define TL_V3_CTP_LANES "
                        << lanes.value()->value << "\n";
     }
+    if (f->HasNonzeroAttr("tl.distributed.auto_sync")) {
+      preamble_stream_ << "#define TL_V3_SYNC_MANAGED 1\n";
+    }
     if (mc2) {
       ICHECK(mc2.value() == "aicpu_ts" || mc2.value() == "ccu");
       ICHECK(has_vector || !reads_sid || has_one_sid_binding)

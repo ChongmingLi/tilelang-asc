@@ -141,9 +141,14 @@ def LegalizePTOVMIMemoryAccess():
     return _ffi_api.LegalizePTOVMIMemoryAccess()  # type: ignore
 
 
-def AutoSchedule():
-    """Schedule materialized internal schedule units for downstream lowering."""
-    return _ffi_api.AutoSchedule()  # type: ignore
+def AutoSchedule(preserve_order: bool = False):
+    """Schedule materialized internal schedule units for downstream lowering.
+
+    When ``preserve_order`` is True (or a PrimFunc carries
+    ``tl.distributed.preserve_order``), skip Z3 scheduling and freeze tasks in
+    program order so downstream ``InsertSync`` can run without reordering.
+    """
+    return _ffi_api.AutoSchedule(preserve_order)  # type: ignore
 
 
 def AssignCore():

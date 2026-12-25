@@ -11,7 +11,6 @@ from tvm.script.ir_builder import tirx as ib
 
 from . import _communication as impl, comm_rw
 from .mode import set_atomic, set_atomic_none
-from .sync import ascend_set_flag, ascend_wait_flag
 from .allocate import alloc_shared
 
 
@@ -31,12 +30,17 @@ def _word(x, dtype):
 
 
 def _handoff(event):
-    _T.evaluate(ascend_set_flag(event, 7))
-    _T.evaluate(ascend_wait_flag(event, 7))
+    ann = {"tl.ascend.progress_handoff": tirx.IntImm("int32", 1)}
+    _T.evaluate(tirx.Call("void", tirx.op.Op.get("tl.ascend_set_flag"), [tirx.StringImm(event), tirx.IntImm("int32", 7)], ann))
+    _T.evaluate(tirx.Call("void", tirx.op.Op.get("tl.ascend_wait_flag"), [tirx.StringImm(event), tirx.IntImm("int32", 7)], ann))
 
 
-def _dsb(ub=False):
-    _T.evaluate(_op("data_barrier", "void", int(ub)))
+def _dsb(ub=False, annotations=None):
+    op = tirx.op.Op.get("tl.ascend_data_barrier")
+    if annotations:
+        _T.evaluate(tirx.Call("void", op, [tirx.IntImm("int32", int(ub))], annotations))
+    else:
+        _T.evaluate(_op("data_barrier", "void", int(ub)))
 
 
 def _control(src, scope):
@@ -69,7 +73,10 @@ def wait_until(src, target, cond="ge", *, scope="device"):
     target = impl._integer(target, "uint64", "target", int(exact), 2 ** (64 if exact else 32) - 1)
     name = "team_wait" if scope == "window" else "ubmem_wait_until_local"
     _T.evaluate(_op(name, "void", ptr, target))
-    _dsb()
+    ann = {"tl.ascend.memory_order": tirx.IntImm("int32", 1)}
+    if scope == "window":
+        ann["tl.ascend.core_hint"] = tirx.IntImm("int32", 1)
+    _dsb(annotations=ann)
     _handoff("S_MTE2")
 
 
@@ -91,9 +98,10 @@ def atomic_store(dst, src, memory_order="seq_cst"):
     if memory_order != "release":
         raise ValueError("Ascend epoch stores require explicit memory_order='release'")
     epoch = impl._integer(src, "uint64", "epoch", 1, 2**64 - 1)
+    release_ann = {"tl.ascend.memory_order": tirx.IntImm("int32", 2)}
     if not isinstance(dst, comm_rw.MappedRegion):
         ptr = _word(dst, "uint64")
-        _dsb()
+        _dsb(annotations=release_ann)
         _T.evaluate(_op("control_store", "void", ptr, epoch))
         return
     a = arith.Analyzer()
@@ -104,7 +112,7 @@ def atomic_store(dst, src, memory_order="seq_cst"):
     # A mapped store also runs on S. Join this core's MTE3 before issuing
     # the 64-bit exchange. An 8-byte DMA alone would not prove atomicity.
     _handoff("MTE3_S")
-    _dsb()
+    _dsb(annotations=release_ann)
     # Keep the displacement as a load in the expression tree. Putting a
     # nested load in a synthetic buffer's elem_offset loses the UB view's
     # own nonzero element offset when the address is flattened.
@@ -126,8 +134,9 @@ def atomic_add(dst, value, memory_order=None, return_prev=False, annotations=Non
     _word(counter, "uint32")
     if isinstance(value, bool) or not isinstance(value, (int, tirx.IntImm)) or not 0 < int(value) < 2**31:
         raise ValueError("Expected a positive static int32 delta")
+    release_ann = {"tl.ascend.memory_order": tirx.IntImm("int32", 2)}
     if annotations is None or annotations == {}:
-        _dsb()
+        _dsb(annotations=release_ann)
         _T.evaluate(ordinary_add(counter, tirx.const(int(value), "uint32")))
         return
     if annotations != {"engine": "mte3"}:
@@ -140,7 +149,7 @@ def atomic_add(dst, value, memory_order=None, return_prev=False, annotations=Non
     if not a.can_prove((buf.elem_offset + i) % 2 == 0) or a.can_prove(i + 1 >= buf.shape[0]):
         raise ValueError("MTE3 progress requires an aligned uint32 pair")
     gm = tirx.decl_buffer((8,), "uint8", data=buf.data, elem_offset=(buf.elem_offset + i) * 4)
-    _dsb()
+    _dsb(annotations=release_ann)
     scratch = alloc_shared((8,), "int32")
     for j in range(8):
         ib.buffer_store(scratch, tirx.const(int(value) if j == 0 else 0, "int32"), [j])

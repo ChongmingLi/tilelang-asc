@@ -215,10 +215,20 @@ inline uint16_t GetAscendCallPipeMask(const Call &call) {
   if (name == "tl.tileop.reduce" || name == "tl.tileop.finalize_reducer") {
     return PipeMask(ResourcePipe::kVector);
   }
-  // tl.tileop.region and tl.access_ptr only carry access metadata for their
-  // enclosing operation; they do not execute on a hardware pipe themselves.
-  if (name == "tl.tileop.region" || op.same_as(tl::access_ptr()))
+  // tl.tileop.region, tl.access_ptr, and distributed address descriptors only
+  // carry access metadata for their enclosing operation; they do not execute
+  // on a hardware pipe themselves.
+  if (name == "tl.tileop.region" || op.same_as(tl::access_ptr()) ||
+      name == "tl.distributed.remote" || name == "tl.distributed.region" ||
+      name == "tl.distributed.rank" || name == "tl.distributed.world_size" ||
+      name == "tl.distributed.context")
     return 0;
+
+  // Ascend distributed V3 / MC2 primitives.
+  if (name == "tl.distributed.v3_pull")
+    return PipeMask(ResourcePipe::kMTE2);
+  if (name.rfind("tl.distributed.", 0) == 0)
+    return PipeMask(ResourcePipe::kScalar);
 
   if (op.same_as(ascend_mad()) || op.same_as(ascend_mad_mx()))
     return PipeMask(ResourcePipe::kCube);
@@ -283,8 +293,12 @@ inline uint16_t GetAscendCallPipeMask(const Call &call) {
       op.same_as(ascend_set_atomic()) || op.same_as(ascend_set_atomic_none()) ||
       op.same_as(ascend_checked_uint64()) ||
       op.same_as(ascend_control_store()) || op.same_as(ascend_control_load()) ||
-      op.same_as(ascend_comm_wait_flag()) || op.same_as(ascend_comm_read()) ||
-      op.same_as(ascend_comm_write()) ||
+      op.same_as(ascend_team_get()) || op.same_as(ascend_team_put()) ||
+      op.same_as(ascend_team_put_value()) ||
+      op.same_as(ascend_team_put_with_notify()) ||
+      op.same_as(ascend_team_flush()) || op.same_as(ascend_team_drain()) ||
+      op.same_as(ascend_team_wait()) || op.same_as(ascend_comm_wait_flag()) ||
+      op.same_as(ascend_comm_read()) || op.same_as(ascend_comm_write()) ||
       op.same_as(ascend_comm_write_value()) ||
       op.same_as(ascend_comm_write_with_notify()) ||
       op.same_as(ascend_comm_commit()) || op.same_as(ascend_comm_drain()) ||

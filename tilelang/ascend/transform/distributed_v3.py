@@ -34,39 +34,56 @@ def _lane_count(kernel, analyzer):
         raise ValueError("Expected one CommRW block binding")
     lanes = 1
 
-    def specialize(expr, bx):
+    def specialize(expr, bx, env):
+        vmap = dict(env)
         if bindings:
-            expr = tirx.stmt_functor.substitute(expr, {bindings[0]: tirx.const(bx, "int32")})
+            vmap[bindings[0]] = tirx.const(bx, "int32")
+        if vmap:
+            expr = tirx.stmt_functor.substitute(expr, vmap)
         return analyzer.simplify(expr)
 
-    def check(stmt, active):
+    def check(stmt, active, env):
         if not active:
+            return
+        nonlocal lanes
+        if isinstance(stmt, tirx.SeqStmt):
+            local_env = dict(env)
+            for item in stmt.seq:
+                if isinstance(item, tirx.Bind):
+                    local_env[item.var] = tirx.stmt_functor.substitute(item.value, local_env) if local_env else item.value
+                    check(tirx.Evaluate(item.value), active, local_env)
+                else:
+                    check(item, active, local_env)
+            return
+        if isinstance(stmt, tirx.IfThenElse):
+            yes, no = [], []
+            for bx in active:
+                cond = specialize(stmt.condition, bx, env)
+                if not isinstance(cond, tirx.IntImm) or int(cond):
+                    yes.append(bx)
+                if not isinstance(cond, tirx.IntImm) or not int(cond):
+                    no.append(bx)
+            check(stmt.then_case, yes, env)
+            if stmt.else_case is not None:
+                check(stmt.else_case, no, env)
             return
 
         def visit(node):
             nonlocal lanes
-            if isinstance(node, tirx.IfThenElse):
-                yes, no = [], []
-                for bx in active:
-                    cond = specialize(node.condition, bx)
-                    if not isinstance(cond, tirx.IntImm) or int(cond):
-                        yes.append(bx)
-                    if not isinstance(cond, tirx.IntImm) or not int(cond):
-                        no.append(bx)
-                check(node.then_case, yes)
-                if node.else_case is not None:
-                    check(node.else_case, no)
+            if isinstance(node, (tirx.SeqStmt, tirx.IfThenElse)):
+                check(node, active, env)
                 return node
             if isinstance(node, tirx.Call) and _name(node) in _CTP:
                 for bx in active:
-                    lane = specialize(node.args[1], bx)
+                    lane = specialize(node.args[1], bx, env)
                     if not isinstance(lane, tirx.IntImm) or int(lane) != bx:
                         raise ValueError("CommRW requires a single SQ owner per lane: use lane=bx or guard lane 0 with bx == 0")
                 lanes = max(lanes, max(active) + 1)
+            return None
 
-        tirx.stmt_functor.ir_transform(stmt, visit, None, ["tirx.IfThenElse", "tirx.Call"])
+        tirx.stmt_functor.ir_transform(stmt, visit, None, ["tirx.SeqStmt", "tirx.IfThenElse", "tirx.Call"])
 
-    check(kernel.body, range(blocks))
+    check(kernel.body, range(blocks), {})
     return lanes
 
 

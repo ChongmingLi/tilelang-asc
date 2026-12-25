@@ -57,6 +57,34 @@ using CoveredDependencyMap =
     std::unordered_map<ffi::Optional<Var>, std::set<DependencyTaskPair>,
                        ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
 
+struct TaskMemoryOrderInfo {
+  bool is_acquire{false};
+  bool is_release{false};
+};
+
+static TaskMemoryOrderInfo InspectTaskMemoryOrder(const TaskNode *task) {
+  class Inspector : public StmtExprVisitor {
+  public:
+    TaskMemoryOrderInfo info;
+
+  private:
+    void VisitExpr_(const CallNode *op) final {
+      if (auto mo = op->annotations.Get("tl.ascend.memory_order")) {
+        if (const auto *code = mo.value().as<IntImmNode>()) {
+          if (code->value == 1) {
+            info.is_acquire = true;
+          } else if (code->value == 2) {
+            info.is_release = true;
+          }
+        }
+      }
+      StmtExprVisitor::VisitExpr_(op);
+    }
+  } inspector;
+  inspector(task->stmt);
+  return inspector.info;
+}
+
 // A bare buffer hint matches every region using its storage. A region hint
 // matches only the same logical buffer and exact footprint.
 static bool HintOperandMatches(const Any &hint, const BufferRegion &query) {
@@ -285,12 +313,14 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
   struct NodeAccesses {
     std::vector<RegionAccess> reads;
     std::vector<RegionAccess> writes;
+    std::vector<TaskNode *> tasks;
   };
   std::vector<NodeAccesses> accesses(n);
+  std::unordered_map<const TaskNode *, TaskMemoryOrderInfo> order_info;
   for (size_t i = 0; i < n; ++i) {
-    std::vector<TaskNode *> tasks;
-    CollectAllTaskNodes(nodes[i], tasks);
-    for (TaskNode *task : tasks) {
+    CollectAllTaskNodes(nodes[i], accesses[i].tasks);
+    for (TaskNode *task : accesses[i].tasks) {
+      order_info.emplace(task, InspectTaskMemoryOrder(task));
       for (const BufferRegion &region : task->GetReadRegions())
         accesses[i].reads.push_back({task, region});
       for (const BufferRegion &region : task->GetWriteRegions())
@@ -461,6 +491,35 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
       consider(accesses[i].writes, accesses[j].reads);
       consider(accesses[i].writes, accesses[j].writes);
       consider(accesses[i].reads, accesses[j].writes);
+
+      // One-way Acquire / Release boundaries (same-iteration program order i <
+      // j).
+      if (i < j) {
+        // Acquire: wait_until orders subsequent GM reads without blocking
+        // earlier prefetches.
+        for (TaskNode *lhs_task : accesses[i].tasks) {
+          if (!order_info[lhs_task].is_acquire)
+            continue;
+          for (const RegionAccess &rhs : accesses[j].reads) {
+            if (!IsGlobalBuffer(rhs.region->buffer))
+              continue;
+            if (order_info[rhs.task].is_acquire)
+              continue;
+            add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs_task, rhs.task);
+          }
+        }
+        // Release: atomic_store/atomic_add(release) waits for earlier GM writes
+        // without blocking subsequent unrelated work.
+        for (TaskNode *rhs_task : accesses[j].tasks) {
+          if (!order_info[rhs_task].is_release)
+            continue;
+          for (const RegionAccess &lhs : accesses[i].writes) {
+            if (!IsGlobalBuffer(lhs.region->buffer))
+              continue;
+            add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs.task, rhs_task);
+          }
+        }
+      }
 
       if (i == j && nodes[i]->IsControl()) {
         CoveredDependencyMap covered = subtree_covered(nodes[i]);
