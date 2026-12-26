@@ -3470,33 +3470,30 @@ SBlock InsertKernelSync(const Stmt &kernel_body, ScheduledTIR scheduled_tir) {
                                cross_core_flag_reservation);
   flag_allocator.Plan();
 
-  // Terminal acquire fences.  A window/device-scope poll with no later global
-  // read produces no dependency, so InsertSync would otherwise leave the kernel
-  // without the acquire ordering that strip_progress_handoffs /
-  // TL_V3_SYNC_MANAGED removed.  Emit an adjacent producer-pipe -> MTE2
-  // self-fence for every such task.
+  // Terminal acquire fences.  A window/device-scope poll must order every
+  // later MTE2 load, but the acquire boundary in AnalyzeDependencies only
+  // pairs it with tasks whose global read the memory detector recorded.
+  // Remote descriptors (tl.distributed.remote) are never recorded, so an MTE2
+  // pull can still sit between the poll and the first covered endpoint, and
+  // any other outgoing edge would otherwise suppress this fence.  Emit an
+  // adjacent producer-pipe -> MTE2 self-fence for every acquire task; a
+  // redundant pair is cheaper than a lost acquire edge.
   for (TaskNode *task : tasks) {
     if (!IsAcquireTask(task))
       continue;
-    bool covered = false;
-    for (const SyncPoint &point : analyzer.SyncPoints()) {
-      if (analyzer.SiteRegistry().Src(point).path_end == task) {
-        covered = true;
-        break;
-      }
-    }
-    if (covered)
-      continue;
     const std::string producer_pipe = GetResourcePipeName(task->GetPipeMask());
     const std::string hard_event = GetHardEvent(producer_pipe, "MTE2");
-    const std::string domain =
-        std::to_string(task->GetCoreMask()) + ":" + hard_event;
-    const int base_id = flag_allocator.ReserveExtraIds(domain, 1);
-    const PrimExpr event_id = IntImm(DataType::Int(32), base_id);
-    InsertStatement(task, MakeAscendSetFlag(hard_event, event_id),
-                    /*at_beginning=*/false, task->GetCoreMask());
-    InsertStatement(task, MakeAscendWaitFlag(hard_event, event_id),
-                    /*at_beginning=*/false, task->GetCoreMask());
+    for (CoreMask core : analyzer.SiteRegistry().Cores()) {
+      if (!HasCore(task->GetCoreMask(), core))
+        continue;
+      const std::string domain = std::to_string(core) + ":" + hard_event;
+      const int base_id = flag_allocator.ReserveExtraIds(domain, 1);
+      const PrimExpr event_id = IntImm(DataType::Int(32), base_id);
+      InsertStatement(task, MakeAscendSetFlag(hard_event, event_id),
+                      /*at_beginning=*/false, core);
+      InsertStatement(task, MakeAscendWaitFlag(hard_event, event_id),
+                      /*at_beginning=*/false, core);
+    }
   }
 
   SyncMaterializer(analyzer.SiteRegistry(), analyzer.SyncPoints(),
